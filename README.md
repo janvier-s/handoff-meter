@@ -2,11 +2,19 @@
 
 **Tells you when carrying on in a long conversation costs more than handing off to a fresh agent.**
 
-A Claude Code mod in the spirit of [cache-tax](https://github.com/karanb192/claude-code-mods). Before a send, once handing off (for example with Orca's "hand off to another agent" button) would be cheaper over the next few turns, it stops that one send with the figures:
+A Claude Code mod in the spirit of [cache-tax](https://github.com/karanb192/claude-code-mods). Before a send, once handing off to a fresh agent would be cheaper over the next few turns, it holds that send and asks:
 
-> handoff-meter: context 250k: the next 10 turns here ≈ $4.00; handing off ≈ $1.55 (saves ~$2.45, pays for itself after 2 turns). Orca's hand-off button is the cheaper road from here. Send it again to carry on here.
+> handoff-meter: context 250k: the next 10 turns here ≈ $4.00; handing off ≈ $1.55 (saves ~$2.45, pays for itself after 2 turns). Hand off to a fresh agent?
+>
+> **Hand off now** · **Carry on here** · **Carry on, mute handoff-meter**
 
-Send it again and it goes through; it does not stop you again until the saving doubles. The status line shows `hand off saves ~$X` while handing off is the cheaper road.
+- **Hand off now** starts a new Claude Code agent in the same Orca workspace (`orca agent launch`), on the same model and effort, as Orca's "hand off to another agent" button does. Its first prompt holds the recent chat (about 10k tokens: what was said, with a mark for each tool call), the path to this session's full transcript, and the message you had just typed, which is not sent here. This session stays open.
+- **Carry on here** sends your message.
+- **Carry on, mute** sends it and turns the meter off (`/handoff-meter unmute` turns it back on).
+
+Whatever you choose, it does not ask again until the saving doubles. If the dialog is dismissed, the send is stopped once with the figures, and sending again goes through. The status line shows `hand off saves ~$X` while handing off is the cheaper road.
+
+Hand off needs [Orca](https://onorca.dev) (its `orca` command). Without it, use whatever handoff your setup has.
 
 ## Install
 
@@ -45,9 +53,10 @@ Prices are list prices for Fable 5.2 / 5.1 / 5, Mythos, Opus 5.5 / 5 / 4.x, Sonn
 | Command | What it does |
 | --- | --- |
 | `/handoff-meter status` | The figures and the verdict for this conversation |
+| `/handoff-meter handoff [message]` | Hand off now, whatever the figures say, optionally with a first message |
 | `/handoff-meter horizon 10` | How many more turns you expect to work |
-| `/handoff-meter guard warn` | Show the figures without stopping the send |
-| `/handoff-meter guard refuse` | Stop the send once (the default) |
+| `/handoff-meter guard warn` | Show the figures without asking or stopping the send |
+| `/handoff-meter guard refuse` | Ask before the send (the default) |
 | `/handoff-meter mute` / `unmute` | Turn the warning off or on |
 
 A prompt no person sent (a task notification, a scheduled trigger) is never stopped, only warned about.
