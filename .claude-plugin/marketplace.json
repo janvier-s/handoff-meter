@@ -1,0 +1,12 @@
+{
+  "name": "handoff-meter",
+  "owner": {
+    "name": "janvier-s"
+  },
+  "plugins": [
+    {
+      "name": "handoff-meter",
+      "source": "./"
+    }
+  ]
+}
