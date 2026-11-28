@@ -1,18 +1,27 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
-import { estimate, excerpt, priceOf } from '../hooks/register'
+import { compact, estimate, excerpt, median, priceOf, pushed, touchedDirs, withHeld } from '../hooks/register'
 
 const OPUS: [number, number, number] = [0.2, 8, 20]
 const near = (a: number, b: number) => Math.abs(a - b) < 1e-9
 
 test('estimate: a small context says carry on, a big one says hand off', async () => {
   expect(estimate(60000, 30000, 8, 10, OPUS).saving < 0).toBe(true)
-  const big = estimate(150000, 30000, 8, 10, OPUS)
+  const big = estimate(150000, 30000, 8, 10, OPUS, 3000, 25000)
   // 10 turns x 8 requests x 150k x $0.20/M = $2.40 carrying on
   expect(near(big.cont, 2.4)).toBe(true)
-  // once: 150k x 0.2 + 4k x 20 + 59k x 8 (per M) = $0.582; then 10 x 8 x 59k x 0.2/M = $0.944
-  expect(near(big.hand, 1.526)).toBe(true)
+  // nothing is written from this context: once = 58k x $8/M = $0.464; then 10 x 8 x 58k x 0.2/M = $0.928
+  expect(near(big.hand, 1.392)).toBe(true)
   expect(big.breakEven).toBe(4)
+})
+
+test('estimate: a cold cache adds the rewrite to carrying on, and can pay a handoff at once', async () => {
+  const warm = estimate(260000, 30000, 8, 10, OPUS, 3000, 25000)
+  const cold = estimate(260000, 30000, 8, 10, OPUS, 3000, 25000, true)
+  // 260k x ($8 - $0.20)/M = $2.028 more
+  expect(near(cold.cont - warm.cont, 2.028)).toBe(true)
+  expect(near(cold.hand, warm.hand)).toBe(true)
+  expect(cold.breakEven).toBe(0)
 })
 
 test('estimate: a context no bigger than a fresh start never pays back', async () => {
@@ -41,6 +50,14 @@ test('every current family has its own price, whatever the id looks like', async
   expect(priceOf('some-other-model', 50000)).toBe(null)
 })
 
+test('median and pushed: one odd turn or session does not move the estimate', async () => {
+  expect(median([8, 9, 40])).toBe(9)
+  expect(median([8, 40])).toBe(24)
+  expect(pushed([1, 2, 3, 4, 5], 6, 5)).toEqual([2, 3, 4, 5, 6])
+  // A 120k first message among 30k fresh starts leaves the baseline at 30k.
+  expect(median(pushed([30000, 31000, 29000, 30500], 120000, 5))).toBe(30500)
+})
+
 const TRANSCRIPT = [
   '{"partial row',
   JSON.stringify({ type: 'user', message: { content: 'please fix the parser' } }),
@@ -51,17 +68,52 @@ const TRANSCRIPT = [
 ].join('\n')
 
 test('excerpt keeps what was said and marks tool calls, nothing else', async () => {
-  expect(excerpt(TRANSCRIPT)).toBe('[user] please fix the parser\n\n[assistant] Looking at it.\n[tool Bash]\n\n[assistant] Fixed.')
+  expect(excerpt(TRANSCRIPT)).toBe('U: please fix the parser\nA: Looking at it.\n(tools: Bash)\nA: Fixed.')
   expect(excerpt(TRANSCRIPT, 20).startsWith('[earlier messages omitted]')).toBe(true)
 })
 
-type Run = { logs: string[]; statuses: Array<string | undefined>; sends: Array<{ drop?: string; text?: string }>; asks: string[]; runs: string[][] }
+const call = (name: string) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name, input: {} }] } })
+const said = (type: string, text: string) => JSON.stringify({ type, message: { content: [{ type: 'text', text }] } })
+
+test('excerpt folds a run of tool-only turns into one line', async () => {
+  const t = ['x', said('assistant', 'Status: checking.'), call('Bash'), call('Bash'), call('Read'), call('Bash'), said('assistant', 'Done.'), call('Bash')].join('\n')
+  expect(excerpt(t)).toBe('A: Status: checking.\n(tools: Bash×3, Read)\nA: Done.\n(tools: Bash)')
+})
+
+test('excerpt does not nest an earlier handoff prompt', async () => {
+  const t = ['x', JSON.stringify({ type: 'user', message: { content: 'Continue work from the prior Orca session using the context below.\n[assistant] [tool Bash]' } }), said('assistant', 'Picking up.')].join('\n')
+  expect(excerpt(t)).toBe('U: (handoff prompt from an earlier session, omitted)\nA: Picking up.')
+})
+
+test('excerpt keeps the last two turns whole and shortens older ones', async () => {
+  const t = ['x',
+    said('user', 'one'), said('assistant', 'Status: a.'), call('Bash'), said('assistant', 'Report one.\n\nMore detail.'),
+    said('user', 'two'), said('assistant', 'Status: b.'), call('Bash'), said('assistant', 'Report two.'),
+    said('user', 'three'), call('Read'), said('assistant', 'Report three.'),
+  ].join('\n')
+  expect(excerpt(t)).toBe('U: one\nA: Report one. […]\nU: two\nA: Status: b.\nA: Report two.\nU: three\n(tools: Read)\nA: Report three.')
+  // Over budget, whole old turns go first.
+  expect(excerpt(t, 70)).toBe('[earlier turns omitted]\nU: three\n(tools: Read)\nA: Report three.')
+})
+
+test('compact drops bold, table rules and padding, and blank lines', async () => {
+  expect(compact('**Book**\n\n| Book | Diffs |\n|---|---:|\n| 4 Kings  | 60 |\n\n- a  ')).toBe('Book\nBook | Diffs\n4 Kings | 60\n- a')
+})
+
+test('touchedDirs finds cd and git -C targets, newest first, and skips variables', async () => {
+  const bash = (command: string) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command } }] } })
+  const t = ['x', bash('cd ~/repo-a && ls'), bash('cd $TMPDIR/s && python3 x.py'), bash('git -C "/w/repo b" status; cd /w/c')].join('\n')
+  expect(touchedDirs(t, '/Users/me')).toEqual(['/w/repo b', '/w/c', '/Users/me/repo-a'])
+})
+
+type Run = { logs: string[]; statuses: Array<string | undefined>; sends: Array<{ drop?: string; text?: string }>; asks: string[]; runs: string[][]; fills: string[]; commands: string[]; toasts: string[]; store: Map<string, unknown> }
 
 // Drives the mod as a session would: start, a send, one turn of 8 requests reporting a context, then three more sends.
-async function session($: any, on: any, o: { ctx: number; resumed?: number; model?: string; effort?: string; guard?: string; origin?: string; ask?: string; orcaFails?: boolean }): Promise<Run> {
+async function session($: any, on: any, o: { ctx: number; resumed?: number; model?: string; effort?: string; guard?: string; origin?: string; ask?: string; orcaFails?: boolean; fill?: boolean; texts?: string[]; env?: Record<string, string>; hasExit?: boolean; first?: string; ctxs?: number[]; afterTurn?: () => Promise<void>; git?: (args: string[]) => { exitCode: number; stdout: string; stderr: string } | undefined }): Promise<Run> {
   const model = o.model ?? 'claude-opus-5-5'
-  const run: Run = { logs: [], statuses: [], sends: [], asks: [], runs: [] }
-  const store = new Map<string, unknown>(o.guard ? [['guard', o.guard]] : [])
+  const run: Run = { logs: [], statuses: [], sends: [], asks: [], runs: [], fills: [], commands: [], toasts: [], store: new Map() }
+  const store = run.store
+  if (o.guard) store.set('guard', o.guard)
   on('command.register', () => ({ value: { command: 'handoff-meter' } }))
   on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
   on('session.model', () => ({ value: model }))
@@ -74,10 +126,11 @@ async function session($: any, on: any, o: { ctx: number; resumed?: number; mode
   on('turn.step', async function* (_: unknown, e: any) {
     return {
       turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn',
-      usage: { model, input_tokens: 10, output_tokens: 100, cache_read_input_tokens: o.ctx - 10, cache_creation_input_tokens: 0 },
+      usage: { model, input_tokens: 10, output_tokens: 100, cache_read_input_tokens: (o.ctxs?.[e.index] ?? o.ctx) - 10, cache_creation_input_tokens: 0 },
     }
   })
   on('turn.complete', () => ({ text: '' }))
+  if (o.fill) on('prompt.fill', (_: unknown, e: any) => { run.fills.push(e.text); return { isFilled: true } })
   if (o.ask) {
     on('tool.call', { tool: 'AskUserQuestion' }, (_: unknown, e: any) => {
       const q = e.questions[0].question
@@ -88,20 +141,28 @@ async function session($: any, on: any, o: { ctx: number; resumed?: number; mode
     on('session.cwd', () => ({ value: '/w/sub' }))
     on('fs.stat', () => ({ value: { size: TRANSCRIPT.length } }))
     on('fs.read', () => ({ value: TRANSCRIPT }))
+    on('env.get', (_: unknown, e: any) => ({ value: o.env?.[e.name] }))
+    on('clock.sleep', () => ({ value: undefined }))
+    on('ui.toast', (_: unknown, e: any) => { run.toasts.push(e.text); return { value: undefined } })
+    on('command.list', () => ({ value: o.hasExit ? [{ name: 'exit' }, { name: 'help' }] : [{ name: 'help' }] }))
+    on('command.run', { command: 'exit' }, () => { run.commands.push('exit'); return { text: '' } })
     on('process.run', (_: unknown, e: any) => {
+      if (e.argv[0] === 'git') return { value: o.git?.(e.argv.slice(1)) ?? { exitCode: 128, stdout: '', stderr: 'not a git repository' } }
       run.runs.push(e.argv)
+      if (e.argv.includes('show')) return { value: { exitCode: 0, stdout: JSON.stringify({ result: { places: [{ title: 'Fix the parser' }] } }), stderr: '' } }
       return { value: o.orcaFails ? { exitCode: 1, stdout: '', stderr: 'no such worktree' } : { exitCode: 0, stdout: '{}', stderr: '' } }
     })
   }
 
   const origin = { kind: o.origin ?? 'user' }
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  run.sends.push(await $.prompt.submit({ text: 'first', origin }))
+  run.sends.push(await $.prompt.submit({ text: o.first ?? 'first', origin }))
   for (let i = 0; i < 8; i++) {
     for await (const _ of $.turn.step({ turnId: 't1', index: i, model, messageCount: 2 + i, ...(o.effort ? { effort: o.effort } : {}) })) { /* drain */ }
   }
   await $.turn.complete({ turnId: 't1', answer: '', stopReason: 'end_turn' })
-  for (const text of ['second', 'second again', 'third']) run.sends.push(await $.prompt.submit({ text, origin }))
+  await o.afterTurn?.()
+  for (const text of o.texts ?? ['second', 'second again', 'third']) run.sends.push(await $.prompt.submit({ text, origin }))
   return run
 }
 
@@ -114,12 +175,12 @@ test('a 40k session raises nothing', async ($, on) => {
   expect(r.statuses.filter(Boolean).length).toBe(0)
 })
 
-test('like cache-tax: a 250k send is dropped once with the figures, the resend goes through', async ($, on) => {
+test('no dialog: a 250k send is held once with the figures, and travels with the next send', async ($, on) => {
   const r = await session($, on, { ctx: 250000, resumed: 250000 })
   expect(r.sends[0]?.drop).toContain('handoff-meter: context 250k')
-  expect(r.sends[0]?.drop).toContain('Send it again')
-  // The resend, and everything after it, goes through.
-  expect(r.sends.slice(1).map(x => x.text)).toEqual(['second', 'second again', 'third'])
+  expect(r.sends[0]?.drop).toContain('carries your message along')
+  // The held message goes first in the next send, and everything after it goes through.
+  expect(r.sends.slice(1).map(x => x.text)).toEqual(['first\n\nsecond', 'second again', 'third'])
   expect(warnings(r).length).toBe(0)
   expect(r.statuses.some(s => typeof s === 'string' && s.startsWith('hand off saves'))).toBe(true)
 })
@@ -158,10 +219,45 @@ test('Hand off now: a new agent starts with the chat, the transcript and the mes
   expect(launch.slice(1, 5)).toEqual(['agent', 'launch', '--agent', 'claude'])
   expect(launch.slice(-4)).toEqual(['--model', 'claude-opus-5-5', '--effort', 'high'])
   const prompt = launch[launch.indexOf('--prompt') + 1]!
-  expect(prompt).toContain('[user] please fix the parser')
+  expect(prompt).toContain('U: please fix the parser')
+  expect(prompt).not.toContain('Git state')
   expect(prompt).toContain('/t/session.jsonl')
   expect(prompt).toContain("The user's next message")
   expect(prompt.trimEnd().endsWith('second')).toBe(true)
+})
+
+test('Hand off now: the git state of this workspace travels with the prompt', async ($, on) => {
+  const git = (args: string[]) => {
+    if (args[0] === 'rev-parse') return { exitCode: 0, stdout: '/w\n', stderr: '' }
+    if (args[0] === 'status') return { exitCode: 0, stdout: '## main...origin/main [ahead 2]\n M a.ts\n?? b.ts\n', stderr: '' }
+    if (args[0] === 'log') return { exitCode: 0, stdout: 'abc1234 Fix the parser\n', stderr: '' }
+  }
+  const r = await session($, on, { ctx: 250000, effort: 'high', ask: 'Hand off now', git })
+  const launch = r.runs.find(a => a.includes('launch'))!
+  const prompt = launch[launch.indexOf('--prompt') + 1]!
+  expect(prompt).toContain('Git state at handoff')
+  expect(prompt).toContain('/w | main [ahead 2] | HEAD abc1234 Fix the parser | dirty: M a.ts, ?? b.ts')
+})
+
+test('a cache used a moment ago is warm', async ($, on) => {
+  const clock = mock.clock(on)
+  const r = await session($, on, { ctx: 150000, afterTurn: () => clock.advance(60_000) })
+  expect(r.sends[1]?.drop).toContain('context 150k:')
+})
+
+test('after two hours away the cache counts as cold, and the handoff pays at once', async ($, on) => {
+  const clock = mock.clock(on)
+  const r = await session($, on, { ctx: 150000, afterTurn: () => clock.advance(7_200_000) })
+  expect(r.sends[1]?.drop).toContain('context 150k (cache cold):')
+  expect(r.sends[1]?.drop).toContain('pays for itself at once')
+})
+
+test('a handed-in session records the handoff prompt and the re-reading, not a fresh start', async ($, on) => {
+  const r = await session($, on, { ctx: 40000, first: 'Continue work from a prior Claude Code session (handed off by handoff-meter)', ctxs: [36000, 40000, 45000, 50000, 52000, 55000, 58000, 60000] })
+  // baseline 30k (default): the first request of 36k holds a 6k prompt; the first turn read 60k - 36k = 24k more.
+  expect(r.store.get('notes')).toEqual([6000])
+  expect(r.store.get('rereads')).toEqual([24000])
+  expect(r.store.get('baselines')).toBe(undefined)
 })
 
 test('Carry on here: the message goes through and the warning counts as seen', async ($, on) => {
@@ -181,5 +277,61 @@ test('Carry on, mute: the message goes through and nothing asks again', async ($
 test('a failed launch keeps the message unsent and says why', async ($, on) => {
   const r = await session($, on, { ctx: 250000, resumed: 250000, ask: 'Hand off now', orcaFails: true })
   expect(r.sends[0]?.drop).toContain('the handoff failed (no such worktree)')
-  expect(r.sends[1]?.text).toBe('second')
+  expect(r.sends[1]?.text).toBe('first\n\nsecond')
+})
+
+test('withHeld: the held message goes first, never twice', async () => {
+  expect(withHeld(null, 'b')).toBe('b')
+  expect(withHeld('a', 'b')).toBe('a\n\nb')
+  expect(withHeld('a', ' a ')).toBe(' a ')
+  expect(withHeld('a', '')).toBe('a')
+})
+
+test('a held message goes back in the prompt box; sending it unchanged sends it once', async ($, on) => {
+  const r = await session($, on, { ctx: 250000, resumed: 250000, fill: true, texts: ['first', 'second'] })
+  expect(r.fills).toEqual(['first'])
+  expect(r.sends[0]?.drop).toContain('back in the prompt box')
+  expect(r.sends.slice(1).map(x => x.text)).toEqual(['first', 'second'])
+})
+
+test("text typed under the dialog's Other is sent here with the message", async ($, on) => {
+  const r = await session($, on, { ctx: 250000, resumed: 250000, ask: 'also check the tests' })
+  expect(r.sends[0]?.text).toBe('first\n\nalso check the tests')
+  expect(r.runs.length).toBe(0)
+  expect(r.asks.length).toBe(1)
+})
+
+const settle = () => new Promise(r => setTimeout(r, 20))
+
+test('Hand off, close: an Orca terminal agent closes its own tab after the handoff', async ($, on) => {
+  const r = await session($, on, { ctx: 250000, resumed: 250000, ask: 'Hand off, close this agent', env: { ORCA_TERMINAL_HANDLE: 'term_x' } })
+  await settle()
+  expect(r.sends[0]?.drop).toContain('Closing this tab.')
+  const verbs = r.runs.map(a => a.slice(1, 3).join(' '))
+  expect(verbs).toEqual(['agent launch', 'terminal close'])
+  expect(r.runs[1]).toContain('term_x')
+  expect(r.runs[1]).toContain('--tab')
+})
+
+test('Hand off, close: an Orca chat is renamed and its session ended', async ($, on) => {
+  const r = await session($, on, { ctx: 250000, resumed: 250000, ask: 'Hand off, close this agent', env: { ORCA_AGENT_SESSION_ID: 'sess1' }, hasExit: true })
+  await settle()
+  expect(r.sends[0]?.drop).toContain('Ending this session')
+  const rename = r.runs.find(a => a.includes('rename'))!
+  expect(rename.slice(rename.indexOf('--session'), rename.indexOf('--session') + 4)).toEqual(['--session', 'sess1', '--name', '(handed off) Fix the parser'])
+  expect(r.commands).toEqual(['exit'])
+})
+
+test('Hand off, close: with no /exit the chat is only renamed', async ($, on) => {
+  const r = await session($, on, { ctx: 250000, resumed: 250000, ask: 'Hand off, close this agent', env: { ORCA_AGENT_SESSION_ID: 'sess1' } })
+  await settle()
+  expect(r.sends[0]?.drop).toContain('close its tab when you are done')
+  expect(r.commands.length).toBe(0)
+})
+
+test('Hand off, close: outside Orca nothing is closed', async ($, on) => {
+  const r = await session($, on, { ctx: 250000, resumed: 250000, ask: 'Hand off, close this agent' })
+  await settle()
+  expect(r.sends[0]?.drop).toContain('not running in Orca')
+  expect(r.runs.filter(a => a.includes('close') || a.includes('rename')).length).toBe(0)
 })
