@@ -67,33 +67,51 @@ const TRANSCRIPT = [
   JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Fixed.' }] } }),
 ].join('\n')
 
-test('excerpt keeps what was said and marks tool calls, nothing else', async () => {
-  expect(excerpt(TRANSCRIPT)).toBe('U: please fix the parser\nA: Looking at it.\n(tools: Bash)\nA: Fixed.')
-  expect(excerpt(TRANSCRIPT, 20).startsWith('[earlier messages omitted]')).toBe(true)
+test('excerpt keeps what was said: no tool calls, no tool output, no narration', async () => {
+  expect(excerpt(TRANSCRIPT)).toBe('U: please fix the parser\nA: Fixed.')
 })
 
 const call = (name: string) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name, input: {} }] } })
 const said = (type: string, text: string) => JSON.stringify({ type, message: { content: [{ type: 'text', text }] } })
 
-test('excerpt folds a run of tool-only turns into one line', async () => {
-  const t = ['x', said('assistant', 'Status: checking.'), call('Bash'), call('Bash'), call('Read'), call('Bash'), said('assistant', 'Done.'), call('Bash')].join('\n')
-  expect(excerpt(t)).toBe('A: Status: checking.\n(tools: Bash×3, Read)\nA: Done.\n(tools: Bash)')
-})
-
 test('excerpt does not nest an earlier handoff prompt', async () => {
-  const t = ['x', JSON.stringify({ type: 'user', message: { content: 'Continue work from the prior Orca session using the context below.\n[assistant] [tool Bash]' } }), said('assistant', 'Picking up.')].join('\n')
-  expect(excerpt(t)).toBe('U: (handoff prompt from an earlier session, omitted)\nA: Picking up.')
+  const t = ['x', said('user', 'Continue work from the prior Orca session using the context below.\n[assistant] [tool Bash]'), said('assistant', 'Picking up.')].join('\n')
+  expect(excerpt(t)).toBe('A: Picking up.')
 })
 
-test('excerpt keeps the last two turns whole and shortens older ones', async () => {
+test('excerpt keeps one answer per turn, and only the first paragraph of older ones', async () => {
   const t = ['x',
-    said('user', 'one'), said('assistant', 'Status: a.'), call('Bash'), said('assistant', 'Report one.\n\nMore detail.'),
-    said('user', 'two'), said('assistant', 'Status: b.'), call('Bash'), said('assistant', 'Report two.'),
-    said('user', 'three'), call('Read'), said('assistant', 'Report three.'),
+    said('user', 'one'), said('assistant', 'Status.'), call('Bash'), said('assistant', 'Report one.\n\nMore detail.'),
+    said('user', 'two'), said('assistant', 'Report two.\n\nWhole.'),
   ].join('\n')
-  expect(excerpt(t)).toBe('U: one\nA: Report one. […]\nU: two\nA: Status: b.\nA: Report two.\nU: three\n(tools: Read)\nA: Report three.')
-  // Over budget, whole old turns go first.
-  expect(excerpt(t, 70)).toBe('[earlier turns omitted]\nU: three\n(tools: Read)\nA: Report three.')
+  expect(excerpt(t)).toBe('U: one\nA: Report one. […]\nU: two\nA: Report two.\nWhole.')
+})
+
+test('excerpt drops code blocks, pastes, reminders and notifications', async () => {
+  const t = ['x',
+    said('user', 'fix it\n<pasted_content id="a">\nhuge log\n</pasted_content id="a">\n<system-reminder>noise</system-reminder>'),
+    said('user', '<task-notification>done</task-notification>'),
+    said('user', '[Request interrupted by user]'),
+    said('assistant', 'Run this:\n```sh\nnpm test\n```\nThen reload.'),
+  ].join('\n')
+  expect(excerpt(t)).toBe('U: fix it\n[paste]\nA: Run this:\n[code]\nThen reload.')
+})
+
+test('excerpt stays under its cap, keeping the goal, the newest messages and the last answer', async () => {
+  const rows = ['x']
+  for (let i = 0; i < 40; i++) rows.push(said('user', `ask ${i} ${'u'.repeat(1000)}`), said('assistant', `answer ${i} ${'a'.repeat(3000)}`))
+  const out = excerpt(rows.join('\n'))
+  expect(out.length <= 5000).toBe(true)
+  expect(out.startsWith('U: ask 0 ')).toBe(true)
+  expect(out).toContain('[earlier turns omitted]')
+  expect(out).toContain('U: ask 39 ')
+  expect(out).toContain('A: answer 39 ')
+  expect(out.includes('ask 5 ')).toBe(false)
+})
+
+test('excerpt takes the goal from the head of a transcript too long to read whole', async () => {
+  const head = ['{}', said('user', 'the goal'), '{"cut'].join('\n')
+  expect(excerpt(['x', said('user', 'later'), said('assistant', 'ok')].join('\n'), 5000, head)).toBe('U: the goal\n[earlier turns omitted]\nU: later\nA: ok')
 })
 
 test('compact drops bold, table rules and padding, and blank lines', async () => {
@@ -237,6 +255,23 @@ test('Hand off now: the git state of this workspace travels with the prompt', as
   const prompt = launch[launch.indexOf('--prompt') + 1]!
   expect(prompt).toContain('Git state at handoff')
   expect(prompt).toContain('/w | main [ahead 2] | HEAD abc1234 Fix the parser | dirty: M a.ts, ?? b.ts')
+})
+
+test('a cold 60k context is asked about though the saving is small', async ($, on) => {
+  const clock = mock.clock(on)
+  const r = await session($, on, { ctx: 60000, ctxs: [30000, 60000, 60000, 60000, 60000, 60000, 60000, 60000], afterTurn: () => clock.advance(7_200_000) })
+  expect(r.sends[1]?.drop).toContain('context 60k (cache cold):')
+})
+
+test('Hand off now: a clean repository is left out of the prompt', async ($, on) => {
+  const git = (args: string[]) => {
+    if (args[0] === 'rev-parse') return { exitCode: 0, stdout: '/w\n', stderr: '' }
+    if (args[0] === 'status') return { exitCode: 0, stdout: '## main\n', stderr: '' }
+    if (args[0] === 'log') return { exitCode: 0, stdout: 'abc1234 Fix the parser\n', stderr: '' }
+  }
+  const r = await session($, on, { ctx: 250000, ask: 'Hand off now', git })
+  const launch = r.runs.find(a => a.includes('launch'))!
+  expect(launch[launch.indexOf('--prompt') + 1]!.includes('Git state')).toBe(false)
 })
 
 test('a cache used a moment ago is warm', async ($, on) => {

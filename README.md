@@ -2,13 +2,13 @@
 
 **Tells you when carrying on in a long conversation costs more than handing off to a fresh agent.**
 
-A Claude Code mod in the spirit of [cache-tax](https://github.com/karanb192/claude-code-mods). Before a send, once handing off to a fresh agent would be cheaper over the next few turns, it holds that send and asks:
+A Claude Code mod in the spirit of [cache-tax](https://github.com/karanb192/claude-code-mods). Before a send, once the cache is cold on a context of 50k tokens or more, or once handing off to a fresh agent would be cheaper over the next few turns, it holds that send and asks:
 
 > handoff-meter: context 250k: the next 10 turns here ≈ $4.00; handing off ≈ $1.55 (saves ~$2.45, pays for itself after 2 turns). Hand off to a fresh agent?
 >
 > **Hand off now** · **Hand off, close this agent** · **Carry on here** · **Carry on, mute handoff-meter**
 
-- **Hand off now** starts a new Claude Code agent in the same Orca workspace (`orca agent launch`), on the same model and effort, as Orca's "hand off to another agent" button does. Its first prompt holds the recent chat (about 10k tokens: what was said, with the tool calls between messages folded into one line, and any earlier handoff prompt left out), the path to this session's full transcript, and the message you had just typed, which is not sent here. This session stays open.
+- **Hand off now** starts a new Claude Code agent in the same Orca workspace (`orca agent launch`), on the same model and effort, as Orca's "hand off to another agent" button does. Its first prompt holds a lean excerpt of the chat (at most 5,000 characters: your first request, your latest messages, the agent's last answer and the first line of earlier ones; no tool calls, code blocks or pastes), the path to this session's full transcript, and the message you had just typed, which is not sent here. This session stays open.
 - **Hand off, close this agent** does the same, then closes this one. In an Orca terminal its tab closes. Orca can't close a chat from outside, so a chat is renamed "(handed off) …" and its session is ended with `/exit`, leaving you to close the tab.
 - **Carry on here** sends your message.
 - Typing your own answer under **Other** carries on here and sends that text along with your message.
