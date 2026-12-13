@@ -25,6 +25,8 @@ const MIN_SAVING_USD = 0.5
 const LONG_PROMPT_TOKENS = 100000
 // A cold context this big is asked about whatever the saving, as long as there is one (cache-tax's threshold).
 const COLD_TOKENS = 50000
+// How long before expiry the cooling warning shows: after keepwarm's ping at 50 minutes, so a held cache stays quiet.
+const WARN_LEAD_MS = 5 * 60 * 1000
 
 const KEY_BASELINE = 'baseline'
 const KEY_BASELINES = 'baselines'
@@ -132,7 +134,7 @@ export function estimate(ctx: number, baseline: number, steps: number, horizon: 
   return { cont, hand, saving: cont - hand, breakEven: owed <= 0 ? 0 : gain > 0 ? Math.ceil(owed / gain) : null }
 }
 
-type State = { guard: 'refuse' | 'warn'; dropped: boolean; held: string | null; ctx: number; model: string | null; effort: string | null; steps: number; stepLog: number[]; turnSteps: number; firstTurn: boolean; warnedAt: number; baseline: number; note: number; reread: number; cold: boolean; lastAt: number | null; ttlMs: number | null; handedIn: boolean; firstAsk: number; horizon: number; muted: boolean }
+type State = { guard: 'refuse' | 'warn'; dropped: boolean; held: string | null; ctx: number; model: string | null; effort: string | null; steps: number; stepLog: number[]; turnSteps: number; firstTurn: boolean; warnedAt: number; baseline: number; note: number; reread: number; cold: boolean; lastAt: number | null; ttlMs: number | null; handedIn: boolean; firstAsk: number; horizon: number; muted: boolean; cooling: { cancel: () => void } | null }
 
 function current(s: State): Estimate | null {
   const price = priceOf(s.model, s.ctx)
@@ -389,6 +391,29 @@ async function handOff($: EngineInterface, s: State, typed: string, close = fals
   return close ? done + (await closeSelf($, cwd)) : `${done} This session stays open; close it when you're done with it.`
 }
 
+function unwatch(s: State): void {
+  s.cooling?.cancel()
+  s.cooling = null
+}
+
+// One timer per idle stretch: warns shortly before the cache expires. Anything that reads the cache re-arms it.
+async function watch($: EngineInterface, s: State): Promise<void> {
+  unwatch(s)
+  const t = await now($)
+  if (t == null || s.lastAt == null || s.ctx < COLD_TOKENS) return
+  const ttl = s.ttlMs ?? HOUR_MS
+  const lead = Math.min(WARN_LEAD_MS, ttl / 5)
+  const left = s.lastAt + ttl - t
+  if (!(left > 0)) return
+  s.cooling = $.clock.after(Math.max(0, left - lead), () => {
+    s.cooling = null
+    if (s.muted) return
+    const text = `cache cools in ${Math.round(Math.min(left, lead) / 60000)}m (${kt(s.ctx)}): send a message, /keepwarm, or /handoff-meter handoff`
+    $.ui.status(text)
+    $.ui.toast(`handoff-meter: ${text}`)
+  })
+}
+
 // A held message is never lost: it goes back in the prompt box, and it travels with whatever is sent next.
 async function hold($: EngineInterface, s: State, text: string): Promise<string> {
   s.dropped = true
@@ -407,7 +432,7 @@ export function withHeld(held: string | null, text: string): string {
 }
 
 export const register: Register = on => {
-  const s: State = { guard: 'refuse', dropped: false, held: null, ctx: 0, model: null, effort: null, steps: DEFAULT_STEPS, stepLog: [DEFAULT_STEPS], turnSteps: 0, firstTurn: true, warnedAt: 0, baseline: DEFAULT_BASELINE, note: DEFAULT_NOTE, reread: DEFAULT_REREAD, cold: false, lastAt: null, ttlMs: null, handedIn: false, firstAsk: 0, horizon: DEFAULT_HORIZON, muted: false }
+  const s: State = { guard: 'refuse', dropped: false, held: null, ctx: 0, model: null, effort: null, steps: DEFAULT_STEPS, stepLog: [DEFAULT_STEPS], turnSteps: 0, firstTurn: true, warnedAt: 0, baseline: DEFAULT_BASELINE, note: DEFAULT_NOTE, reread: DEFAULT_REREAD, cold: false, lastAt: null, ttlMs: null, handedIn: false, firstAsk: 0, horizon: DEFAULT_HORIZON, muted: false, cooling: null }
 
   on('session.start', async ($, e, next) => {
     const r = await next(e)
@@ -492,6 +517,7 @@ export const register: Register = on => {
       s.lastAt = null
       s.cold = false
       s.warnedAt = 0
+      unwatch(s)
     }
     if (e.source !== 'resume' && e.source !== 'fork') return r
     if (typeof e.context_tokens === 'number' && e.context_tokens > 0) s.ctx = e.context_tokens
@@ -502,6 +528,7 @@ export const register: Register = on => {
     s.firstTurn = false
     s.warnedAt = 0
     refresh($, s)
+    await watch($, s)
     return r
   })
 
@@ -559,6 +586,7 @@ export const register: Register = on => {
   })
 
   on('turn.step', async function* ($, e, next) {
+    if (!e.agentId) unwatch(s)
     const sentAt = e.agentId ? null : await now($)
     const r = yield* next(e)
     const u = r.usage
@@ -604,6 +632,21 @@ export const register: Register = on => {
     }
     s.firstTurn = false
     refresh($, s)
+    await watch($, s)
+    return r
+  })
+
+  // keepwarm and its like ping with a fork of this conversation, which reads the cache and restarts its lifetime.
+  on('model.fork', async ($, e, next) => {
+    const sentAt = await now($)
+    const r = await next(e)
+    const reply = ((r as any)?.value ?? r) as { isAnswered?: boolean } | null
+    if (reply?.isAnswered && !e.from?.agentId && s.lastAt != null && sentAt != null) {
+      s.lastAt = sentAt
+      s.cold = false
+      refresh($, s)
+      await watch($, s)
+    }
     return r
   })
 
@@ -613,6 +656,7 @@ export const register: Register = on => {
       const u = await $.session.usage()
       if (u.context.tokens) s.ctx = u.context.tokens
       s.warnedAt = 0
+      unwatch(s)
       refresh($, s)
     }
     return r

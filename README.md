@@ -16,6 +16,8 @@ A Claude Code mod in the spirit of [cache-tax](https://github.com/karanb192/clau
 
 Whatever you choose, it does not ask again until the saving doubles. If the dialog is dismissed, or a handoff fails, the send is held with the figures: the message goes back in the prompt box where it can be, and whatever you send next carries it along, so it is never lost. The status line shows `hand off saves ~$X` while handing off is the cheaper road.
 
+Five minutes before the cache expires on a context of 50k tokens or more, a toast and the status line say so; nothing is blocked. A ping that forks the conversation, such as cache-tax's `keepwarm`, restarts the countdown, so a held cache stays quiet. `mute` turns this off too.
+
 Hand off needs [Orca](https://onorca.dev) (its `orca` command). Without it, use whatever handoff your setup has.
 
 ## Install

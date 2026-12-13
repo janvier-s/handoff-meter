@@ -294,6 +294,56 @@ test('a resume within the cache lifetime is not asked about as cold', async ($, 
   expect((r.sends[0]?.drop ?? '').includes('cache cold')).toBe(false)
 })
 
+const MIN = 60_000
+// Another mod that pings as keepwarm does, raised here by a command of its own.
+const PINGER = {
+  plugins: [{
+    name: 'pinger',
+    register(on: any) {
+      on('command.run', { command: 'ping-probe' }, async ($: any) => { await $.model.fork({ prompt: 'ping' }); return { text: '' } })
+    },
+  }],
+}
+const toasting = (on: any, toasts: string[]) => on('ui.toast', (_: unknown, e: any) => { toasts.push(e.text); return { value: undefined } })
+
+test('5 minutes before the cache expires, a toast and the status say so, once', async ($, on) => {
+  const clock = mock.clock(on)
+  const toasts: string[] = []
+  toasting(on, toasts)
+  const r = await session($, on, { ctx: 150000, texts: [] })
+  await clock.advance(54 * MIN)
+  expect(toasts.length).toBe(0)
+  await clock.advance(MIN)
+  expect(toasts.length).toBe(1)
+  expect(toasts[0]).toContain('cache cools in 5m')
+  expect(r.statuses.at(-1)).toContain('cache cools in 5m')
+  await clock.advance(30 * MIN)
+  expect(toasts.length).toBe(1)
+})
+
+test('a keepwarm ping restarts the countdown', PINGER, async ($, on) => {
+  const clock = mock.clock(on)
+  const toasts: string[] = []
+  toasting(on, toasts)
+  on('model.fork', () => ({ value: { isAnswered: true, text: 'ok' } }))
+  await session($, on, { ctx: 150000, texts: [] })
+  await clock.advance(50 * MIN)
+  await $.command.run({ command: 'ping-probe', args: '' })
+  await clock.advance(54 * MIN)
+  expect(toasts.length).toBe(0)
+  await clock.advance(MIN)
+  expect(toasts.length).toBe(1)
+})
+
+test('a small context gets no cooling warning', async ($, on) => {
+  const clock = mock.clock(on)
+  const toasts: string[] = []
+  toasting(on, toasts)
+  await session($, on, { ctx: 40000, texts: [] })
+  await clock.advance(59 * MIN)
+  expect(toasts.length).toBe(0)
+})
+
 test('a cache used a moment ago is warm', async ($, on) => {
   const clock = mock.clock(on)
   const r = await session($, on, { ctx: 150000, afterTurn: () => clock.advance(60_000) })
