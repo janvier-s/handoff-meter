@@ -425,7 +425,7 @@ export const register: Register = on => {
     s.guard = (await $.store.get(KEY_GUARD)) === 'warn' ? 'warn' : 'refuse'
     s.model = await $.session.model()
     const u = await $.session.usage()
-    s.ctx = u.context.tokens ?? 0
+    s.ctx = u.context.tokens || s.ctx
     s.firstTurn = !s.ctx
     s.warnedAt = 0
     await $.command.register({
@@ -482,6 +482,27 @@ export const register: Register = on => {
         `verdict      ${verdict}`,
       ].join('\n'),
     }
+  })
+
+  // A resumed session has sent nothing yet: the host's resume fields say how big and how old its context is.
+  on('classic.SessionStart', async ($, e, next) => {
+    const r = await next(e)
+    if (e.source === 'clear') {
+      s.ctx = 0
+      s.lastAt = null
+      s.cold = false
+      s.warnedAt = 0
+    }
+    if (e.source !== 'resume' && e.source !== 'fork') return r
+    if (typeof e.context_tokens === 'number' && e.context_tokens > 0) s.ctx = e.context_tokens
+    if (typeof e.model === 'string') s.model = e.model
+    const t = await now($)
+    if (e.prompt_cache_likely_expired === true) s.lastAt = -Infinity
+    else if (t != null && typeof e.seconds_since_last_response === 'number') s.lastAt = t - e.seconds_since_last_response * 1000
+    s.firstTurn = false
+    s.warnedAt = 0
+    refresh($, s)
+    return r
   })
 
   on('prompt.submit', async ($, e, next) => {

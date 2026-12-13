@@ -127,7 +127,7 @@ test('touchedDirs finds cd and git -C targets, newest first, and skips variables
 type Run = { logs: string[]; statuses: Array<string | undefined>; sends: Array<{ drop?: string; text?: string }>; asks: string[]; runs: string[][]; fills: string[]; commands: string[]; toasts: string[]; store: Map<string, unknown> }
 
 // Drives the mod as a session would: start, a send, one turn of 8 requests reporting a context, then three more sends.
-async function session($: any, on: any, o: { ctx: number; resumed?: number; model?: string; effort?: string; guard?: string; origin?: string; ask?: string; orcaFails?: boolean; fill?: boolean; texts?: string[]; env?: Record<string, string>; hasExit?: boolean; first?: string; ctxs?: number[]; afterTurn?: () => Promise<void>; git?: (args: string[]) => { exitCode: number; stdout: string; stderr: string } | undefined }): Promise<Run> {
+async function session($: any, on: any, o: { ctx: number; resume?: Record<string, unknown>; resumed?: number; model?: string; effort?: string; guard?: string; origin?: string; ask?: string; orcaFails?: boolean; fill?: boolean; texts?: string[]; env?: Record<string, string>; hasExit?: boolean; first?: string; ctxs?: number[]; afterTurn?: () => Promise<void>; git?: (args: string[]) => { exitCode: number; stdout: string; stderr: string } | undefined }): Promise<Run> {
   const model = o.model ?? 'claude-opus-5-5'
   const run: Run = { logs: [], statuses: [], sends: [], asks: [], runs: [], fills: [], commands: [], toasts: [], store: new Map() }
   const store = run.store
@@ -173,7 +173,9 @@ async function session($: any, on: any, o: { ctx: number; resumed?: number; mode
   }
 
   const origin = { kind: o.origin ?? 'user' }
+  on('classic.SessionStart', () => ({}))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  if (o.resume) await $.classic.SessionStart({ source: 'resume', ...o.resume })
   run.sends.push(await $.prompt.submit({ text: o.first ?? 'first', origin }))
   for (let i = 0; i < 8; i++) {
     for await (const _ of $.turn.step({ turnId: 't1', index: i, model, messageCount: 2 + i, ...(o.effort ? { effort: o.effort } : {}) })) { /* drain */ }
@@ -272,6 +274,24 @@ test('Hand off now: a clean repository is left out of the prompt', async ($, on)
   const r = await session($, on, { ctx: 250000, ask: 'Hand off now', git })
   const launch = r.runs.find(a => a.includes('launch'))!
   expect(launch[launch.indexOf('--prompt') + 1]!.includes('Git state')).toBe(false)
+})
+
+test('the first send of a resumed cold session is asked about', async ($, on) => {
+  mock.clock(on)
+  const r = await session($, on, { ctx: 150000, resume: { context_tokens: 150000, seconds_since_last_response: 18000, model: 'claude-opus-5-5' } })
+  expect(r.sends[0]?.drop).toContain('context 150k (cache cold):')
+})
+
+test('a resume the host calls expired counts as cold without a time', async ($, on) => {
+  mock.clock(on)
+  const r = await session($, on, { ctx: 150000, resume: { context_tokens: 150000, prompt_cache_likely_expired: true } })
+  expect(r.sends[0]?.drop).toContain('context 150k (cache cold):')
+})
+
+test('a resume within the cache lifetime is not asked about as cold', async ($, on) => {
+  mock.clock(on)
+  const r = await session($, on, { ctx: 150000, resume: { context_tokens: 150000, seconds_since_last_response: 60 } })
+  expect((r.sends[0]?.drop ?? '').includes('cache cold')).toBe(false)
 })
 
 test('a cache used a moment ago is warm', async ($, on) => {
