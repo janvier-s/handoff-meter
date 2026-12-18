@@ -1,4 +1,4 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, SessionMessage } from 'claude-code'
 
 // handoff-meter: says, before a send, when carrying on in this context would cost more over the next few turns
 // than handing off to a fresh agent (Orca's "hand off to another agent" button).
@@ -508,8 +508,95 @@ export function withHeld(held: string | null, text: string): string {
   return text.trim() ? `${held}\n\n${text}` : held
 }
 
+// Only rebuild standalone text results. Keep opaque handles on every other row.
+export function pruneReads(messages: readonly SessionMessage[]) {
+  const reads = new Map<string, string>()
+  for (const m of messages) {
+    for (const t of m.toolUses) {
+      if (m.role === 'assistant' && t.tool === 'Read' && typeof t.input.file_path === 'string')
+        reads.set(t.tool_use_id, JSON.stringify(t.input))
+    }
+  }
+  const seen = new Map<string, string>()
+  const rows = [...messages]
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const m = rows[i]
+    if (m.role !== 'user' || m.text || m.toolUses.length || m.toolResults?.length !== 1) continue
+    const t = m.toolResults[0]
+    const input = reads.get(t.tool_use_id)
+    if (!input || t.isError || t.text.length < 4096 || (t.result as { type?: string } | undefined)?.type !== 'text') continue
+    const key = JSON.stringify([input, t.text])
+    const newer = seen.get(key)
+    if (!newer) {
+      seen.set(key, t.tool_use_id)
+      continue
+    }
+    rows[i] = { role: 'user', text: '', toolUses: [], toolResults: [{
+      tool_use_id: t.tool_use_id, isError: false, text: '[Duplicate Read omitted. Identical output follows at ' + newer + ']',
+    }] }
+  }
+  return rows.some((row, i) => row !== messages[i]) ? rows : null
+}
+
+// Count only replaced payloads. Five characters/token is a deliberately
+// conservative estimate for source text, not an exact tokenizer.
+export function prunePlan(messages: readonly SessionMessage[]) {
+  const rows = pruneReads(messages)
+  if (!rows) return null
+  let chars = 0
+  rows.forEach((row, i) => {
+    if (row !== messages[i]) chars += messages[i].toolResults![0].text.length - row.toolResults![0].text.length
+  })
+  return { rows, saved: Math.floor(chars / 5) }
+}
+
+function restoreReads(messages: readonly SessionMessage[]) {
+  const reads = new Map<string, string>()
+  for (const m of messages) for (const t of m.toolUses) {
+    if (t.tool === 'Read') reads.set(t.tool_use_id, JSON.stringify(t.input))
+  }
+  const byId = new Map(messages.flatMap(m => m.toolResults ?? []).map(t => [t.tool_use_id, t] as const))
+  let changed = false
+  const rows = messages.map(m => {
+    if (m.role !== 'user' || m.text || m.toolResults?.length !== 1) return m
+    const t = m.toolResults[0]
+    const id = /^\[Duplicate Read omitted[.] Identical output follows at ([^\]]+)\]$/.exec(t.text)?.[1]
+    if (!id || !reads.has(id) || reads.get(id) !== reads.get(t.tool_use_id)) return m
+    const copy = byId.get(id)
+    if (!copy || copy.isError || copy.text.length < 4096) return m
+    changed = true
+    return { role: m.role, text: '', toolUses: [], toolResults: [{ ...copy, tool_use_id: t.tool_use_id }] }
+  })
+  return changed ? rows : null
+}
+
 export const register: Register = on => {
   const s: State = { guard: 'refuse', dropped: false, held: null, ctx: 0, model: null, effort: null, steps: DEFAULT_STEPS, stepLog: [DEFAULT_STEPS], turnSteps: 0, firstTurn: true, warnedAt: 0, baseline: DEFAULT_BASELINE, note: DEFAULT_NOTE, reread: DEFAULT_REREAD, cold: false, lastAt: null, ttlMs: null, handedIn: false, firstAsk: 0, horizon: DEFAULT_HORIZON, muted: false, cooling: null, orchestrated: false, orcaChecked: false, wrapTurns: 0, lastOrigin: null }
+
+  let pressureWarned = false
+  let measuredInput = 0
+  let pending: { cancel: () => void } | undefined
+  function cancelPrune() {
+    pending?.cancel()
+    pending = undefined
+  }
+  let autoWindow = 0
+  let savedTokens = 0
+
+  on('classic.PostToolBatch', async ($, e, next) => {
+    const r = await next(e)
+    if (e.agent_id || s.muted || !measuredInput) return r
+    const tokens = measuredInput
+    measuredInput = 0
+    const window = (await $.session.usage()).context.window
+    if (!window || window <= 0 || !Number.isFinite(window)) return r
+    const pct = Math.floor(tokens * 100 / window)
+    if (pct < 75) pressureWarned = false
+    if (pressureWarned || pct < 85) return r
+    pressureWarned = true
+    const note = `Context at ${pct}% (${tokens}/${window} input tokens at last sample). Preserve key decisions and remaining work before compaction. Keep tool output focused.`
+    return { ...r, additionalContext: [...(r.additionalContext ?? []), note] }
+  })
 
   on('session.start', async ($, e, next) => {
     const r = await next(e)
@@ -603,6 +690,9 @@ export const register: Register = on => {
       s.lastAt = null
       s.cold = false
       s.warnedAt = 0
+      cancelPrune()
+      pressureWarned = false
+      measuredInput = 0
       s.wrapTurns = 0
       unwatch(s)
     }
@@ -620,6 +710,7 @@ export const register: Register = on => {
   })
 
   on('prompt.submit', async ($, e, next) => {
+    cancelPrune()
     s.turnSteps = 0
     if (e.origin.kind === 'plugin' || typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
     // A session opened by a handoff measures the handoff, not a fresh start.
@@ -693,7 +784,7 @@ export const register: Register = on => {
   })
 
   on('turn.step', async function* ($, e, next) {
-    if (!e.agentId) unwatch(s)
+    if (!e.agentId) { cancelPrune(); unwatch(s) }
     const sentAt = e.agentId ? null : await now($)
     const r = yield* next(e)
     const u = r.usage
@@ -708,6 +799,7 @@ export const register: Register = on => {
       if (u.ephemeral_1h_input_tokens) s.ttlMs = HOUR_MS
       else if (u.ephemeral_5m_input_tokens) s.ttlMs = FIVE_MIN_MS
       const tokens = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
+      measuredInput = tokens > 0 && Number.isFinite(tokens) ? tokens : 0
       if (tokens) s.ctx = tokens
       if (u.model) s.model = u.model
       if (typeof e.effort === 'string') s.effort = e.effort
@@ -742,6 +834,38 @@ export const register: Register = on => {
       s.steps = median(s.stepLog)
     }
     s.firstTurn = false
+    cancelPrune()
+    if (!s.muted && !s.orchestrated && s.ctx > 0) {
+      try {
+        const window = (await $.session.usage()).context.window
+        if (window > 0 && s.ctx >= window * 0.75) {
+          const plan = prunePlan(await $.session.messages())
+          if (plan && plan.saved >= window * 0.10 && s.ctx >= window * 0.85 && s.lastAt != null) {
+            const last = s.lastAt
+            pending = $.clock.after((s.ttlMs ?? HOUR_MS) + 1000, async () => {
+              pending = undefined
+              if (s.muted || s.orchestrated || s.lastAt !== last || !(await isCold($, s))) return
+              try {
+                const currentWindow = (await $.session.usage()).context.window
+                if (window !== currentWindow || s.ctx < window * 0.85) return
+                autoWindow = window
+                const result = await $.session.compact({ instructions: 'hm-auto-prune' })
+                if (result.messages && savedTokens > 0) {
+                  s.ctx = Math.max(0, s.ctx - savedTokens)
+                  refresh($, s)
+                  $.ui.log('handoff-meter: pruned duplicate reads. Restore with /compact hm-restore.')
+                }
+              } catch (err) {
+                $.ui.log('handoff-meter: automatic pruning unavailable. ' + String(err))
+              } finally {
+                autoWindow = 0
+                savedTokens = 0
+              }
+            })
+          }
+        }
+      } catch { /* Missing history must never interrupt the turn. */ }
+    }
     refresh($, s)
     await watch($, s)
     return r
@@ -762,11 +886,33 @@ export const register: Register = on => {
   })
 
   on('session.compact', async ($, e, next) => {
+    const manual = !e.agentId && e.trigger === 'manual' ? e.instructions?.trim() : ''
+    const auto = !e.agentId && e.trigger === 'plugin' && autoWindow > 0 && e.instructions === 'hm-auto-prune'
+    if (manual === 'hm-restore') {
+      const messages = restoreReads(e.messages)
+      if (!messages) return { skip: 'No restorable reads.' }
+      cancelPrune()
+      measuredInput = 0
+      return { messages }
+    }
+    if (auto || manual === 'hm-prune') {
+      const plan = prunePlan(e.messages)
+      if (auto && (!plan || plan.saved < autoWindow * 0.10)) return { skip: 'Insufficient duplicate reads.' }
+      if (auto && plan) savedTokens = plan.saved
+      const messages = plan?.rows
+      if (!messages) return { skip: 'No eligible duplicate text reads.' }
+      cancelPrune()
+      measuredInput = 0
+      return { messages }
+    }
     const r = await next(e)
-    if (!e.agentId) {
+    if (!e.agentId && !r.skip && e.trigger !== 'precompute') {
       const u = await $.session.usage()
       if (u.context.tokens) s.ctx = u.context.tokens
       s.warnedAt = 0
+      cancelPrune()
+      pressureWarned = false
+      measuredInput = 0
       unwatch(s)
       refresh($, s)
     }

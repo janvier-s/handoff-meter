@@ -95,3 +95,13 @@ claude plugin test .
 ## Licence
 
 MIT
+
+## Context pressure and duplicate reads
+
+After a main-session tool batch, the model gets one advisory at 85% of the reported context window. It rearms below 75%, on clear or after completed compaction. Mute silences the advisory.
+
+With this mod loaded, run `/compact hm-prune` to replace older copies of identical standalone Read text results (at least 4096 characters and identical arguments) with references to the newest copy. This changes active history and may invalidate cached input. No matching results skips compaction. Normal compaction is unchanged. Check that the updated mod is loaded first. Without it Claude treats hm-prune as ordinary summary instructions.
+
+Automatic pruning is enabled by default. After a main turn reaches 75%, the meter checks for duplicate reads. At 85% or more, it schedules pruning only if estimated savings reach 10% of the entire window (five removed characters per token). It waits one cache lifetime after the turn, defaulting to an hour if unknown. The session must stay open. New work cancels the timer, and a cache refresh prevents the scheduled edit. The meter checks the duplicates again before applying changes. Muted sessions and recognized Orca orchestration runs skip automatic pruning. The pressure advisory can still appear during a busy turn.
+
+Use `/compact hm-restore` while the reference and matching newer result are still present to restore omitted text. This cannot recover content lost to later summarization. Restoring can invalidate cached input. The meter estimates context after pruning until the next measured request.

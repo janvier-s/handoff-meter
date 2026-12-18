@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { compact, estimate, excerpt, handoffPrompt, median, orchestratedTranscript, priceOf, pushed, question, touchedDirs, withHeld } from '../hooks/register'
+import { pruneReads, compact, estimate, excerpt, handoffPrompt, median, orchestratedTranscript, priceOf, pushed, question, touchedDirs, withHeld } from '../hooks/register'
 
 const OPUS: [number, number, number] = [0.2, 8, 20]
 const near = (a: number, b: number) => Math.abs(a - b) < 1e-9
@@ -127,7 +127,7 @@ test('touchedDirs finds cd and git -C targets, newest first, and skips variables
 type Run = { options: unknown[][]; logs: string[]; statuses: Array<string | undefined>; sends: Array<{ drop?: string; text?: string }>; asks: string[]; runs: string[][]; fills: string[]; commands: string[]; toasts: string[]; store: Map<string, unknown> }
 
 // Drives the mod as a session would: start, a send, one turn of 8 requests reporting a context, then three more sends.
-async function session($: any, on: any, o: { ctx: number; resume?: Record<string, unknown>; resumed?: number; model?: string; effort?: string; guard?: string; origin?: string; ask?: string; orcaFails?: boolean; fill?: boolean; texts?: string[]; env?: Record<string, string>; hasExit?: boolean; first?: string; ctxs?: number[]; afterTurn?: () => Promise<void>; git?: (args: string[]) => { exitCode: number; stdout: string; stderr: string } | undefined; toolUses?: Array<Record<string, unknown>>; transcript?: string }): Promise<Run> {
+async function session($: any, on: any, o: { batches?: string[][]; ctx: number; resume?: Record<string, unknown>; resumed?: number; model?: string; effort?: string; guard?: string; origin?: string; ask?: string; orcaFails?: boolean; fill?: boolean; texts?: string[]; env?: Record<string, string>; hasExit?: boolean; first?: string; ctxs?: number[]; afterTurn?: () => Promise<void>; git?: (args: string[]) => { exitCode: number; stdout: string; stderr: string } | undefined; toolUses?: Array<Record<string, unknown>>; transcript?: string }): Promise<Run> {
   const model = o.model ?? 'claude-opus-5-5'
   const run: Run = { options: [], logs: [], statuses: [], sends: [], asks: [], runs: [], fills: [], commands: [], toasts: [], store: new Map() }
   const store = run.store
@@ -174,12 +174,14 @@ async function session($: any, on: any, o: { ctx: number; resume?: Record<string
   }
 
   const origin = { kind: o.origin ?? 'user' }
+  on('classic.PostToolBatch', () => ({ additionalContext: ['existing'] }))
   on('classic.SessionStart', () => ({}))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   if (o.resume) await $.classic.SessionStart({ source: 'resume', ...o.resume })
   run.sends.push(await $.prompt.submit({ text: o.first ?? 'first', origin }))
   for (let i = 0; i < 8; i++) {
     for await (const _ of $.turn.step({ turnId: 't1', index: i, model, messageCount: 2 + i, ...(o.effort ? { effort: o.effort } : {}) })) { /* drain */ }
+    if (o.batches) o.batches.push((await $.classic.PostToolBatch({ tool_calls: [] })).additionalContext)
   }
   await $.turn.complete({ turnId: 't1', answer: '', stopReason: 'end_turn' })
   await o.afterTurn?.()
@@ -557,3 +559,58 @@ test('the question says how many turns of work a handoff needs, and to carry on 
   const cold = question(150000, 10, estimate(150000, 30000, 8, 10, OPUS, 3000, 25000, true))
   expect(cold).toContain('cheaper even for one turn')
 })
+
+test('context warning preserves other hooks and rearms below 75%', async ($, on) => {
+  const batches: string[][] = []
+  await session($, on, { ctx: 900000, ctxs: [849999, 850000, 900000, 750000, 850000, 749999], batches, texts: [] })
+  expect(batches.map(b => b.length)).toEqual([1, 2, 1, 1, 1, 1, 2, 1])
+  expect(batches[1][0]).toBe('existing')
+  expect(batches[1][1].includes('85%')).toBe(true)
+})
+
+test('manual pruning keeps latest text, skips errors, media, other files and mixed rows', async ($, on) => {
+  const rows: any[] = []
+  for (const id of ['old', 'error', 'media', 'other', 'mixed', 'changed', 'new']) {
+    rows.push({ role: 'assistant', text: '', toolUses: [{ tool: 'Read', input: { file_path: id === 'other' ? '/b' : '/a' }, tool_use_id: id }] })
+    rows.push({ role: 'user', text: id === 'mixed' ? 'keep' : '', toolUses: [], toolResults: [{
+      tool_use_id: id, isError: id === 'error', result: { type: id === 'media' ? 'image' : 'text' }, text: (id === 'changed' ? 'y' : 'x').repeat(5000),
+    }] })
+  }
+  const result = await $.session.compact({ trigger: 'manual', instructions: 'hm-prune', messages: rows })
+  expect(result.messages.slice(2)).toEqual(rows.slice(2))
+  expect(result.messages[1].toolResults[0].tool_use_id).toBe('old')
+  expect(result.messages[1].toolResults[0].text.includes('new')).toBe(true)
+  expect(pruneReads(result.messages)).toBe(null)
+  expect(rows[1].toolResults[0].text.length).toBe(5000)
+})
+
+function repeatedReads(size: number) {
+  return ['first', 'second'].flatMap(id => [
+    { role: 'assistant', text: '', toolUses: [{ tool: 'Read', input: { file_path: '/src' }, tool_use_id: id }] },
+    { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: id, isError: false, result: { type: 'text' }, text: 'a'.repeat(size) }] },
+  ])
+}
+
+test('cold cache with substantial savings prunes and allows restoring the original text', async ($, on) => {
+  const clock = mock.clock(on)
+  const messages = repeatedReads(510000)
+  on('ui.toast', () => ({ value: undefined }))
+  // The host enriches the plugin call with the current transcript and trigger.
+  on('session.compact', (_: unknown, e: any) => e.trigger ? { skip: 'unexpected fallback' } : $.session.compact({ trigger: 'plugin', instructions: e.instructions, messages }))
+  on('session.messages', () => ({ value: messages }))
+  const r = await session($, on, { ctx: 850000, texts: ['continue coding'], afterTurn: () => clock.advance(7200000) })
+  expect(r.logs.some(l => l.includes('pruned duplicate'))).toBe(true)
+
+  const compact = await $.session.compact({ trigger: 'manual', instructions: 'hm-prune', messages })
+  const restored = await $.session.compact({ trigger: 'manual', instructions: 'hm-restore', messages: compact.messages })
+  expect(restored.messages).toEqual(messages)
+})
+
+for (const [ctx, size, delay] of [[849999, 510000, 7200000], [850000, 490000, 7200000], [850000, 510000, 0]]) {
+  test('skip auto pruning for ' + [ctx, size, delay].join('/'), async ($, on) => {
+    const clock = mock.clock(on)
+    on('session.messages', () => ({ value: repeatedReads(size) }))
+    const r = await session($, on, { ctx, texts: ['continue coding'], afterTurn: () => clock.advance(delay) })
+    expect(r.logs.some(l => l.includes('prun'))).toBe(false)
+  })
+}
