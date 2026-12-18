@@ -6,7 +6,9 @@ A Claude Code mod in the spirit of [cache-tax](https://github.com/karanb192/clau
 
 > handoff-meter: context 250k: the next 10 turns here ≈ $4.00; handing off ≈ $1.55 (saves ~$2.45, pays for itself after 2 turns). Hand off to a fresh agent?
 >
-> **Hand off now** · **Hand off, close this agent** · **Carry on here** · **Carry on, mute handoff-meter**
+> **Carry on here** · **Hand off now** · **Hand off, close this agent** · **Carry on, mute handoff-meter**
+
+**Carry on here** comes first, so anything that picks a default answer carries on.
 
 - **Hand off now** starts a new Claude Code agent in the same Orca workspace (`orca agent launch`), on the same model and effort, as Orca's "hand off to another agent" button does. Its first prompt holds a lean excerpt of the chat (at most 5,000 characters: your first request, your latest messages, the agent's last answer and the first line of earlier ones; no tool calls, code blocks or pastes), the path to this session's full transcript, and the message you had just typed, which is not sent here. This session stays open.
 - **Hand off, close this agent** does the same, then closes this one. In an Orca terminal its tab closes. Orca can't close a chat from outside, so a chat is renamed "(handed off) …" and its session is ended with `/exit`, leaving you to close the tab.
@@ -58,14 +60,28 @@ Prices are list prices for Fable 5.2 / 5.1 / 5, Mythos, Opus 5.5 / 5 / 4.x, Sonn
 | Command | What it does |
 | --- | --- |
 | `/handoff-meter status` | The figures and the verdict for this conversation |
-| `/handoff-meter handoff [message]` | Hand off now, whatever the figures say, optionally with a first message |
+| `/handoff-meter handoff [message]` | Hand off now, whatever the figures say, optionally with a first message (refused in an Orca orchestration run; `handoff --force` overrides) |
 | `/handoff-meter handoff-close [message]` | The same, then close this agent |
 | `/handoff-meter horizon 10` | How many more turns you expect to work |
 | `/handoff-meter guard warn` | Show the figures without asking or stopping the send |
 | `/handoff-meter guard refuse` | Ask before the send (the default) |
 | `/handoff-meter mute` / `unmute` | Turn the warning off or on |
 
-A prompt no person sent (a task notification, a scheduled trigger) is never stopped, only warned about.
+A prompt no person sent (a task notification, a scheduled trigger, Orca agent mail) is never stopped, only warned about.
+
+`/handoff-meter status` also shows whether an Orca orchestration run was seen and the origin of the last prompt.
+
+## When it never asks
+
+- **Orca orchestration workers and coordinators.** A dialog blocks an unattended worker ("Worker is waiting on a prompt"), and a handoff breaks the run: the new agent is not the Orca worker, so its `worker_done` is refused (`worker_identity_changed`, `missing_dispatch_id`), and a handed-off coordinator can take the run binding from the real one, which is still active. A session counts as part of a run once it shows any of these: a dispatched worker's first prompt ("You are a dispatched worker", a task ID), agent mail ("You have 1 orchestration message", "──── From: ORCA_SESSION_ID:"), or an `orca orchestration` command among its tool calls. In Orca, a resumed session's transcript is checked once for the same signs. In such a session the figures go to the log only. `/handoff-meter handoff` refuses there; `/handoff-meter handoff --force` hands off anyway.
+- **Agent mail in an Orca chat.** An Orca chat is an Agent SDK host, so every prompt in it, the user's own typing included, arrives with origin `sdk`; the origin cannot tell mail from a person. Mail is recognised by its text and treated as unattended.
+- **Wrap-up prompts.** A prompt that asks the session to wrap up (a checkpoint, a restart request, `progress.md`, `worker_done`, `/exit`, "wrap up", "hand off") leaves about one turn, and a handoff cannot pay for itself in one turn. It is never asked about, even on a cold cache, and it and the next send are priced at a horizon of 1 turn.
+
+**Recommendation:** mute handoff-meter for orchestration runs (`/handoff-meter mute`, or disable the plugin for the day). The detection above is a safety net, not a guarantee: a worker it does not recognise is still asked.
+
+## Handing off inside Orca
+
+The handoff prompt tells the new agent that it is not the prior session. When the prior session was part of an orchestration run (or might have been), it is told not to run `orca orchestration run-use`, worker-start, worker-stop or worker_done, and to report with a plain status message to the coordinator and a file such as `progress.md`.
 
 ## Development
 

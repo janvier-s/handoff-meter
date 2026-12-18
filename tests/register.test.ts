@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { compact, estimate, excerpt, median, priceOf, pushed, touchedDirs, withHeld } from '../hooks/register'
+import { compact, estimate, excerpt, handoffPrompt, median, orchestratedTranscript, priceOf, pushed, touchedDirs, withHeld } from '../hooks/register'
 
 const OPUS: [number, number, number] = [0.2, 8, 20]
 const near = (a: number, b: number) => Math.abs(a - b) < 1e-9
@@ -124,12 +124,12 @@ test('touchedDirs finds cd and git -C targets, newest first, and skips variables
   expect(touchedDirs(t, '/Users/me')).toEqual(['/w/repo b', '/w/c', '/Users/me/repo-a'])
 })
 
-type Run = { logs: string[]; statuses: Array<string | undefined>; sends: Array<{ drop?: string; text?: string }>; asks: string[]; runs: string[][]; fills: string[]; commands: string[]; toasts: string[]; store: Map<string, unknown> }
+type Run = { options: unknown[][]; logs: string[]; statuses: Array<string | undefined>; sends: Array<{ drop?: string; text?: string }>; asks: string[]; runs: string[][]; fills: string[]; commands: string[]; toasts: string[]; store: Map<string, unknown> }
 
 // Drives the mod as a session would: start, a send, one turn of 8 requests reporting a context, then three more sends.
-async function session($: any, on: any, o: { ctx: number; resume?: Record<string, unknown>; resumed?: number; model?: string; effort?: string; guard?: string; origin?: string; ask?: string; orcaFails?: boolean; fill?: boolean; texts?: string[]; env?: Record<string, string>; hasExit?: boolean; first?: string; ctxs?: number[]; afterTurn?: () => Promise<void>; git?: (args: string[]) => { exitCode: number; stdout: string; stderr: string } | undefined }): Promise<Run> {
+async function session($: any, on: any, o: { ctx: number; resume?: Record<string, unknown>; resumed?: number; model?: string; effort?: string; guard?: string; origin?: string; ask?: string; orcaFails?: boolean; fill?: boolean; texts?: string[]; env?: Record<string, string>; hasExit?: boolean; first?: string; ctxs?: number[]; afterTurn?: () => Promise<void>; git?: (args: string[]) => { exitCode: number; stdout: string; stderr: string } | undefined; toolUses?: Array<Record<string, unknown>>; transcript?: string }): Promise<Run> {
   const model = o.model ?? 'claude-opus-5-5'
-  const run: Run = { logs: [], statuses: [], sends: [], asks: [], runs: [], fills: [], commands: [], toasts: [], store: new Map() }
+  const run: Run = { options: [], logs: [], statuses: [], sends: [], asks: [], runs: [], fills: [], commands: [], toasts: [], store: new Map() }
   const store = run.store
   if (o.guard) store.set('guard', o.guard)
   on('command.register', () => ({ value: { command: 'handoff-meter' } }))
@@ -143,7 +143,7 @@ async function session($: any, on: any, o: { ctx: number; resume?: Record<string
   on('prompt.submit', (_: unknown, e: any) => ({ text: e.text }))
   on('turn.step', async function* (_: unknown, e: any) {
     return {
-      turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn',
+      turnId: e.turnId, index: e.index, answer: '', toolUses: e.index === 0 ? (o.toolUses ?? []) : [], stopReason: 'end_turn',
       usage: { model, input_tokens: 10, output_tokens: 100, cache_read_input_tokens: (o.ctxs?.[e.index] ?? o.ctx) - 10, cache_creation_input_tokens: 0 },
     }
   })
@@ -153,12 +153,13 @@ async function session($: any, on: any, o: { ctx: number; resume?: Record<string
     on('tool.call', { tool: 'AskUserQuestion' }, (_: unknown, e: any) => {
       const q = e.questions[0].question
       run.asks.push(q)
+      run.options.push(e.questions[0].options)
       return { result: { questions: e.questions, answers: { [q]: o.ask } } }
     })
     on('session.info', () => ({ value: { transcriptPath: '/t/session.jsonl' } }))
     on('session.cwd', () => ({ value: '/w/sub' }))
-    on('fs.stat', () => ({ value: { size: TRANSCRIPT.length } }))
-    on('fs.read', () => ({ value: TRANSCRIPT }))
+    on('fs.stat', () => ({ value: { size: (o.transcript ?? TRANSCRIPT).length } }))
+    on('fs.read', () => ({ value: o.transcript ?? TRANSCRIPT }))
     on('env.get', (_: unknown, e: any) => ({ value: o.env?.[e.name] }))
     on('clock.sleep', () => ({ value: undefined }))
     on('ui.toast', (_: unknown, e: any) => { run.toasts.push(e.text); return { value: undefined } })
@@ -439,4 +440,111 @@ test('Hand off, close: outside Orca nothing is closed', async ($, on) => {
   await settle()
   expect(r.sends[0]?.drop).toContain('not running in Orca')
   expect(r.runs.filter(a => a.includes('close') || a.includes('rename')).length).toBe(0)
+})
+
+// Orca orchestration and wrap-up (2026-12-18: five workers and their coordinator were asked at a restart checkpoint
+// and handed off, which broke their orchestration identity).
+const launchPrompt = (r: Run) => { const l = r.runs.find(a => a.includes('launch')); return l ? l[l.indexOf('--prompt') + 1]! : '' }
+const DISPATCH = "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\nYour coordinator's Orca session ID is: orca_session_id:5f93\nYour task ID is: task_49575457ede5"
+const MAIL = 'You have 1 orchestration message (msg_rest_13dce). Run `orca orchestration check --run run_7a31`.'
+
+test('the dialog offers Carry on here first, so a default answer carries on', async ($, on) => {
+  const r = await session($, on, { ctx: 250000, resumed: 250000, ask: 'Carry on here' })
+  const labels = (r.options[0] ?? []).map((x: any) => (typeof x === 'string' ? x : x.label))
+  expect(labels[0]).toBe('Carry on here')
+})
+
+test('a wrap-up prompt is never asked about, even on a big context, and is priced at one turn', async ($, on) => {
+  const r = await session($, on, { ctx: 250000, resumed: 250000, ask: 'Hand off now', first: 'RESTART REQUEST: commit, write progress.md and report with worker_done.', texts: [] })
+  expect(r.asks.length).toBe(0)
+  expect(drops(r).length).toBe(0)
+  expect(r.runs.length).toBe(0)
+  const st = await $.command.run({ command: 'handoff-meter', args: 'status' } as any)
+  expect(st.text).toContain('(1 while wrapping up)')
+})
+
+test('a cold cache does not make a wrap-up prompt ask', async ($, on) => {
+  const clock = mock.clock(on)
+  // No dialog mock: an ask would show as a held (dropped) send.
+  const r = await session($, on, { ctx: 150000, texts: ['checkpoint now, then /exit'], afterTurn: () => clock.advance(7_200_000) })
+  expect(drops(r).length).toBe(0)
+  expect(warnings(r)[0]).toContain('(cache cold)')
+  expect(warnings(r)[0]).toContain('wraps the session up')
+})
+
+test('after a wrap-up, ordinary sends are asked about again', async ($, on) => {
+  const r = await session($, on, { ctx: 250000, ask: 'Carry on here', texts: ['wrap up and checkpoint', 'ok', 'now fix the parser', 'and the tests'] })
+  expect(r.asks.length).toBe(1)
+})
+
+test('agent mail in an Orca chat (origin sdk) is never held nor asked about', async ($, on) => {
+  const r = await session($, on, { ctx: 250000, resumed: 250000, origin: 'sdk', ask: 'Hand off now', first: MAIL })
+  expect(r.asks.length).toBe(0)
+  expect(drops(r).length).toBe(0)
+  expect(r.runs.length).toBe(0)
+})
+
+test('an orchestration worker is never asked and never handed off, only logged', async ($, on) => {
+  const r = await session($, on, { ctx: 250000, origin: 'sdk', ask: 'Hand off, close this agent', first: DISPATCH, env: { ORCA_TERMINAL_HANDLE: 'term_w' }, texts: ['keep going on Genesis', 'and Exodus'] })
+  expect(r.asks.length).toBe(0)
+  expect(drops(r).length).toBe(0)
+  expect(r.runs.length).toBe(0)
+  expect(warnings(r)[0]).toContain('Orca orchestration run')
+})
+
+test('a coordinator is recognised by its orca orchestration commands', async ($, on) => {
+  const toolUses = [{ tool_use_id: 'u1', tool: 'Bash', input: { command: '/Applications/Orca.app/Contents/Resources/bin/orca orchestration run-create --json' } }]
+  const r = await session($, on, { ctx: 250000, ask: 'Hand off now', toolUses })
+  expect(r.asks.length).toBe(0)
+  expect(r.runs.length).toBe(0)
+})
+
+test('a resumed worker is recognised from its transcript', async ($, on) => {
+  const transcript = ['x', said('user', DISPATCH), said('assistant', 'On it.')].join('\n')
+  const r = await session($, on, { ctx: 250000, resumed: 250000, origin: 'sdk', ask: 'Hand off now', env: { ORCA_AGENT_SESSION_ID: 's1' }, transcript })
+  expect(r.asks.length).toBe(0)
+  expect(drops(r).length).toBe(0)
+})
+
+test('outside Orca a transcript mentioning orchestration changes nothing', async ($, on) => {
+  const transcript = ['x', said('user', DISPATCH)].join('\n')
+  const r = await session($, on, { ctx: 250000, resumed: 250000, ask: 'Carry on here', transcript })
+  expect(r.asks.length).toBe(1)
+})
+
+test('/handoff-meter handoff refuses in an orchestration run unless forced, and then warns the new agent', async ($, on) => {
+  const r = await session($, on, { ctx: 250000, origin: 'sdk', ask: 'Carry on here', first: DISPATCH, texts: [] })
+  const refused = await $.command.run({ command: 'handoff-meter', args: 'handoff' } as any)
+  expect(refused.text).toContain('not handing off')
+  expect(r.runs.length).toBe(0)
+  await $.command.run({ command: 'handoff-meter', args: 'handoff --force go on' } as any)
+  const p = launchPrompt(r)
+  expect(p).toContain('Orca orchestration: the prior session was a worker or coordinator')
+  expect(p).toContain('`orca orchestration run-use`')
+  expect(p.trimEnd().endsWith('go on')).toBe(true)
+})
+
+test('a handoff in an Orca workspace tells the new agent it is not the original worker', async ($, on) => {
+  const r = await session($, on, { ctx: 250000, resumed: 250000, ask: 'Hand off now', env: { ORCA_AGENT_SESSION_ID: 'sess1' } })
+  const p = launchPrompt(r)
+  expect(p).toContain('Orca: you are a new agent, not the prior session.')
+  expect(p).toContain('worker_done')
+})
+
+test('handoffPrompt outside Orca says nothing of orchestration', async () => {
+  expect(handoffPrompt('/t', 'U: a', '').includes('orchestration')).toBe(false)
+})
+
+test('orchestratedTranscript: a dispatch in the head, a command or agent mail in the tail', async () => {
+  expect(orchestratedTranscript('"You are a dispatched worker."', '')).toBe(true)
+  expect(orchestratedTranscript('', '{"command":"orca orchestration check --run r"}')).toBe(true)
+  expect(orchestratedTranscript('', 'You have 2 orchestration messages')).toBe(true)
+  expect(orchestratedTranscript('please fix the parser', 'orca agent launch')).toBe(false)
+})
+
+test('status names the orchestration and the last origin', async ($, on) => {
+  await session($, on, { ctx: 250000, origin: 'sdk', ask: 'Carry on here', first: DISPATCH, texts: [] })
+  const st = await $.command.run({ command: 'handoff-meter', args: 'status' } as any)
+  expect(st.text).toContain('orchestration run: never asks')
+  expect(st.text).toContain("last prompt's origin: sdk")
 })

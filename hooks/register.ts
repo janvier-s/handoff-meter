@@ -50,6 +50,7 @@ const OLD_ANSWER_CHARS = 200
 const HEAD_BYTES = 200_000
 const LAUNCH_MS = 120000
 const ORCA_BINS = ['orca', '/Applications/Orca.app/Contents/Resources/bin/orca']
+// "Carry on here" comes first: whatever picks a default when nobody is there to answer picks carrying on.
 const CHOICE_HAND = 'Hand off now'
 const CHOICE_CLOSE = 'Hand off, close this agent'
 const CLOSE_DELAY_MS = 1500
@@ -58,6 +59,24 @@ const CHOICE_MUTE = 'Carry on, mute handoff-meter'
 
 // Prompts no person sent: a dropped one would be lost, so these are only warned about (as cache-tax does).
 const UNATTENDED = new Set(['task-notification', 'scheduled-trigger', 'peer', 'peer-send-message', 'projects-relay', 'coordinator', 'observer', 'observer-activity'])
+
+// Orca orchestration. An Orca chat is an Agent SDK host, so everything in it arrives with origin `sdk`: the user's
+// own typing, a coordinator's dispatch and agent mail alike (seen in the transcripts of 2026-12-18: every prompt row
+// has promptSource "sdk"). The origin cannot tell them apart; the text can. A dispatched worker's first prompt, and
+// agent mail as Orca delivers it:
+const ORCA_DISPATCH = /You are a dispatched worker\b|^Your task ID is: task_|\bdispatch[_ ]id\b/im
+const ORCA_MAIL = /^\s*(You have \d+ (orchestration|agent) messages?\b|─+ From: ORCA_SESSION_ID:|Agent mail\b)/i
+// What a coordinator (or a worker) runs: any `orca orchestration` subcommand.
+const ORCA_COMMAND = /\borca\s+orchestration\s+[a-z_-]+/
+// How much of the transcript is scanned for those once per session (a resumed worker or coordinator).
+const ORCA_SCAN_BYTES = 500_000
+
+// A prompt that asks the session to wrap up (a checkpoint before a restart, a final report, an exit): with about
+// one turn left a handoff cannot pay for itself, so it is never offered. The next turns are priced at this horizon.
+const WRAP_UP = /\b(checkpoint|worker_done|progress\.md|wrap(ping)?[ -]up|hand(ing)?[ -]?off|restart (request|checkpoint)|(before|for) (a|the|your) restart)\b|(^|\s)\/exit\b/i
+const WRAP_HORIZON = 1
+// How many sends after a wrap-up prompt are still priced at WRAP_HORIZON (the wrap-up itself and its follow-up).
+const WRAP_TURNS = 2
 
 // $ per million tokens, [cache read, 1h cache write, output]: list prices, November 2026. A 1h cache write is 2x the
 // input price. Effort changes how many tokens a turn spends (measured below), never the price of one. More specific
@@ -134,15 +153,19 @@ export function estimate(ctx: number, baseline: number, steps: number, horizon: 
   return { cont, hand, saving: cont - hand, breakEven: owed <= 0 ? 0 : gain > 0 ? Math.ceil(owed / gain) : null }
 }
 
-type State = { guard: 'refuse' | 'warn'; dropped: boolean; held: string | null; ctx: number; model: string | null; effort: string | null; steps: number; stepLog: number[]; turnSteps: number; firstTurn: boolean; warnedAt: number; baseline: number; note: number; reread: number; cold: boolean; lastAt: number | null; ttlMs: number | null; handedIn: boolean; firstAsk: number; horizon: number; muted: boolean; cooling: { cancel: () => void } | null }
+type State = { guard: 'refuse' | 'warn'; dropped: boolean; held: string | null; ctx: number; model: string | null; effort: string | null; steps: number; stepLog: number[]; turnSteps: number; firstTurn: boolean; warnedAt: number; baseline: number; note: number; reread: number; cold: boolean; lastAt: number | null; ttlMs: number | null; handedIn: boolean; firstAsk: number; horizon: number; muted: boolean; cooling: { cancel: () => void } | null; orchestrated: boolean; orcaChecked: boolean; wrapTurns: number; lastOrigin: string | null }
+
+// The turns still expected: fewer while the session is wrapping up.
+const horizonOf = (s: State) => (s.wrapTurns > 0 ? Math.min(WRAP_HORIZON, s.horizon) : s.horizon)
 
 function current(s: State): Estimate | null {
   const price = priceOf(s.model, s.ctx)
-  return s.ctx && price ? estimate(s.ctx, s.baseline, s.steps, s.horizon, price, s.note, s.reread, s.cold) : null
+  return s.ctx && price ? estimate(s.ctx, s.baseline, s.steps, horizonOf(s), price, s.note, s.reread, s.cold) : null
 }
 
 function line(s: State, e: Estimate): string {
-  return `context ${kt(s.ctx)}${s.cold ? ' (cache cold)' : ''}: the next ${s.horizon} turns here ≈ ${usd(e.cont)}; handing off ≈ ${usd(e.hand)} (saves ~${usd(e.saving)}` +
+  const h = horizonOf(s)
+  return `context ${kt(s.ctx)}${s.cold ? ' (cache cold)' : ''}: the next ${h} turn${h === 1 ? '' : 's'} here ≈ ${usd(e.cont)}; handing off ≈ ${usd(e.hand)} (saves ~${usd(e.saving)}` +
     (e.breakEven === 0 ? ', pays for itself at once)' : e.breakEven != null ? `, pays for itself after ${e.breakEven} turn${e.breakEven === 1 ? '' : 's'})` : ')')
 }
 
@@ -309,9 +332,23 @@ async function repoState($: EngineInterface, dirs: string[]): Promise<string> {
   return out.join('\n')
 }
 
-export function handoffPrompt(transcriptPath: string, recent: string, typed: string, state = ''): string {
+// A handoff agent in Orca is a new process: it does not hold the prior session's orchestration identity. On
+// 2026-12-18 handed-off workers had their worker_done rejected (worker_identity_changed, missing_dispatch_id) and a
+// handed-off coordinator took the run binding from the real one, which was still active.
+export type OrcaContext = 'none' | 'workspace' | 'orchestration'
+
+export function orcaNote(orca: OrcaContext): string[] {
+  if (orca === 'none') return []
+  const rules = 'Do not run `orca orchestration run-use`, worker-start, worker-stop or worker_done: the run, its workers and its dispatches belong to the original coordinator and workers. Report with a plain status message to the coordinator and a file (such as progress.md), and let the coordinator decide what happens next.'
+  return orca === 'orchestration'
+    ? ['', `Orca orchestration: the prior session was a worker or coordinator of an Orca orchestration run. You are a new agent, not that worker or coordinator, and Orca will refuse its identity to you. ${rules}`]
+    : ['', `Orca: you are a new agent, not the prior session. If it was a worker or coordinator of an Orca orchestration run, you do not hold its identity. ${rules}`]
+}
+
+export function handoffPrompt(transcriptPath: string, recent: string, typed: string, state = '', orca: OrcaContext = 'none'): string {
   return [
     'Continue work from a prior Claude Code session (handed off by handoff-meter). Do not resume or modify it.',
+    ...orcaNote(orca),
     '',
     'Recent chat (U: user, A: agent; older turns shortened, tool output left out):',
     '````text',
@@ -333,6 +370,34 @@ async function orca($: EngineInterface, args: string[], cwd: string): Promise<{ 
     try { return await $.process.run([bin, ...args], { cwd, timeoutMs: LAUNCH_MS }) } catch (err) { last = err }
   }
   throw last
+}
+
+// Whether this agent runs in Orca at all (a terminal agent or a chat).
+async function inOrca($: EngineInterface): Promise<boolean> {
+  try {
+    return !!((await $.env.get('ORCA_TERMINAL_HANDLE')) || (await $.env.get('ORCA_AGENT_SESSION_ID')))
+  } catch { return false }
+}
+
+// Whether a transcript shows an Orca orchestration session: a dispatched worker's first prompt in its head, or an
+// `orca orchestration` command or agent mail in its tail.
+export function orchestratedTranscript(head: string, tail: string): boolean {
+  return ORCA_DISPATCH.test(head) || ORCA_COMMAND.test(tail) || /You have \d+ orchestration messages?\b|─+ From: ORCA_SESSION_ID:/.test(tail)
+}
+
+// Once per session, in Orca only: a resumed worker or coordinator sends no dispatch prompt this time.
+async function checkOrchestrated($: EngineInterface, s: State): Promise<void> {
+  if (s.orcaChecked) return
+  s.orcaChecked = true
+  if (s.orchestrated || !(await inOrca($))) return
+  try {
+    const { transcriptPath } = await $.session.info()
+    const { size } = await $.fs.stat(transcriptPath)
+    const head = await $.fs.read(transcriptPath, { offset: 0, length: Math.min(size, HEAD_BYTES) })
+    const offset = Math.max(0, size - ORCA_SCAN_BYTES)
+    const tail = offset ? await $.fs.read(transcriptPath, { offset, length: size - offset }) : head
+    if (orchestratedTranscript(head, tail)) s.orchestrated = true
+  } catch { /* no transcript yet: the prompts and tool calls still tell */ }
 }
 
 // Starts a fresh agent in this workspace with the recent conversation and the transcript's path, as Orca's
@@ -380,7 +445,8 @@ async function handOff($: EngineInterface, s: State, typed: string, close = fals
   let state = ''
   try { state = await repoState($, [cwd, ...touchedDirs(tail, (await $.env.get('HOME')) ?? '')]) } catch { /* no state, no harm */ }
   // Run from this session's folder, orca launches in the workspace that holds it. --effort needs --model.
-  const args = ['agent', 'launch', '--agent', 'claude', '--prompt', handoffPrompt(transcriptPath, recent, typed, state), '--focus', '--json']
+  const orcaCtx: OrcaContext = s.orchestrated ? 'orchestration' : (await inOrca($)) ? 'workspace' : 'none'
+  const args = ['agent', 'launch', '--agent', 'claude', '--prompt', handoffPrompt(transcriptPath, recent, typed, state, orcaCtx), '--focus', '--json']
   if (s.model) {
     args.push('--model', s.model.replace(/\[.*\]$/, ''))
     if (s.effort) args.push('--effort', s.effort)
@@ -408,7 +474,7 @@ async function watch($: EngineInterface, s: State): Promise<void> {
   s.cooling = $.clock.after(Math.max(0, left - lead), () => {
     s.cooling = null
     if (s.muted) return
-    const text = `cache cools in ${Math.round(Math.min(left, lead) / 60000)}m (${kt(s.ctx)}): send a message, /keepwarm, or /handoff-meter handoff`
+    const text = `cache cools in ${Math.round(Math.min(left, lead) / 60000)}m (${kt(s.ctx)}): send a message${s.orchestrated ? ' or /keepwarm' : ', /keepwarm, or /handoff-meter handoff'}`
     $.ui.status(text)
     $.ui.toast(`handoff-meter: ${text}`)
   })
@@ -432,7 +498,7 @@ export function withHeld(held: string | null, text: string): string {
 }
 
 export const register: Register = on => {
-  const s: State = { guard: 'refuse', dropped: false, held: null, ctx: 0, model: null, effort: null, steps: DEFAULT_STEPS, stepLog: [DEFAULT_STEPS], turnSteps: 0, firstTurn: true, warnedAt: 0, baseline: DEFAULT_BASELINE, note: DEFAULT_NOTE, reread: DEFAULT_REREAD, cold: false, lastAt: null, ttlMs: null, handedIn: false, firstAsk: 0, horizon: DEFAULT_HORIZON, muted: false, cooling: null }
+  const s: State = { guard: 'refuse', dropped: false, held: null, ctx: 0, model: null, effort: null, steps: DEFAULT_STEPS, stepLog: [DEFAULT_STEPS], turnSteps: 0, firstTurn: true, warnedAt: 0, baseline: DEFAULT_BASELINE, note: DEFAULT_NOTE, reread: DEFAULT_REREAD, cold: false, lastAt: null, ttlMs: null, handedIn: false, firstAsk: 0, horizon: DEFAULT_HORIZON, muted: false, cooling: null, orchestrated: false, orcaChecked: false, wrapTurns: 0, lastOrigin: null }
 
   on('session.start', async ($, e, next) => {
     const r = await next(e)
@@ -481,7 +547,12 @@ export const register: Register = on => {
       return { text: s.guard === 'refuse' ? 'guard set to refuse: the send is held and you choose to hand off or carry on' : 'guard set to warn: the send goes through with the figures shown, nothing asked' }
     }
     if (words[0] === 'handoff' || words[0] === 'handoff-close') {
-      try { return { text: await handOff($, s, words.slice(1).join(' '), words[0] === 'handoff-close') } } catch (err) { return { text: `handoff-meter: the handoff failed (${err instanceof Error ? err.message : String(err)})` } }
+      await checkOrchestrated($, s)
+      const force = words[1] === '--force'
+      if (s.orchestrated && !force) {
+        return { text: `handoff-meter: not handing off: this session is part of an Orca orchestration run, and a handoff agent cannot take over its identity (its worker_done is refused; a handed-off coordinator would compete for the run). Let it finish or checkpoint, then have the coordinator start a fresh worker. /handoff-meter ${words[0]} --force hands off anyway.` }
+      }
+      try { return { text: await handOff($, s, words.slice(force ? 2 : 1).join(' '), words[0] === 'handoff-close') } } catch (err) { return { text: `handoff-meter: the handoff failed (${err instanceof Error ? err.message : String(err)})` } }
     }
     if (words[0] === 'mute' || words[0] === 'unmute') {
       s.muted = words[0] === 'mute'
@@ -490,19 +561,23 @@ export const register: Register = on => {
       return { text: s.muted ? 'handoff-meter muted (the figures stay in /handoff-meter status)' : 'handoff-meter unmuted' }
     }
     s.cold = await isCold($, s)
+    await checkOrchestrated($, s)
     const est = current(s)
     const verdict = !est
       ? 'no price for this model yet'
-      : est.saving > 0
-        ? `hand off: ${line(s, est)}`
-        : `carry on: the next ${s.horizon} turns here ≈ ${usd(est.cont)}, handing off ≈ ${usd(est.hand)}`
+      : s.orchestrated
+        ? 'carry on: an Orca orchestration session is never handed off'
+        : est.saving > 0
+          ? `hand off: ${line(s, est)}`
+          : `carry on: the next ${horizonOf(s)} turns here ≈ ${usd(est.cont)}, handing off ≈ ${usd(est.hand)}`
     return {
       text: [
         `context      ${s.ctx ? kt(s.ctx) : 'not measured yet'}${s.model ? ` (${s.model})` : ''}`,
         `fresh start  ${kt(s.baseline)} + handoff prompt ${kt(s.note)} + re-reading ${kt(s.reread)}`,
         `cache        ${s.cold ? 'cold: carrying on rewrites the whole context first' : 'warm'}`,
         `requests     ~${s.steps.toFixed(1)} per turn`,
-        `horizon      ${s.horizon} turns`,
+        `horizon      ${s.horizon} turns${s.wrapTurns > 0 ? ` (${horizonOf(s)} while wrapping up)` : ''}`,
+        `orca         ${s.orchestrated ? 'orchestration run: never asks, never hands off' : 'no orchestration seen'}${s.lastOrigin ? ` (last prompt's origin: ${s.lastOrigin})` : ''}`,
         `guard        ${s.guard === 'refuse' ? 'ask before the send (/handoff-meter guard warn to only show the figures)' : 'warn only (/handoff-meter guard refuse to be asked)'}`,
         `verdict      ${verdict}`,
       ].join('\n'),
@@ -517,6 +592,7 @@ export const register: Register = on => {
       s.lastAt = null
       s.cold = false
       s.warnedAt = 0
+      s.wrapTurns = 0
       unwatch(s)
     }
     if (e.source !== 'resume' && e.source !== 'fork') return r
@@ -537,9 +613,17 @@ export const register: Register = on => {
     if (e.origin.kind === 'plugin' || typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
     // A session opened by a handoff measures the handoff, not a fresh start.
     if (s.firstTurn && HANDOFF_PROMPT.test(e.text.trimStart())) s.handedIn = true
+    s.lastOrigin = e.origin.kind
+    // Agent mail is no person's send, whatever its origin says (in an Orca chat everything is `sdk`).
+    const mail = ORCA_MAIL.test(e.text)
+    if (mail || ORCA_DISPATCH.test(e.text)) s.orchestrated = true
+    await checkOrchestrated($, s)
+    const wrap = WRAP_UP.test(e.text)
+    s.wrapTurns = wrap ? WRAP_TURNS : Math.max(0, s.wrapTurns - 1)
+    const unattended = mail || UNATTENDED.has(e.origin.kind)
     s.cold = await isCold($, s)
     // The next send of a person's after a hold goes through, carrying the held message, and counts as the warning seen.
-    if (s.dropped && !UNATTENDED.has(e.origin.kind)) {
+    if (s.dropped && !unattended) {
       const text = withHeld(s.held, e.text)
       s.dropped = false
       s.held = null
@@ -552,16 +636,28 @@ export const register: Register = on => {
     if (!est) return next(e)
     const coldBig = s.cold && s.ctx >= COLD_TOKENS && est.saving > 0
     if (!coldBig && (est.saving <= MIN_SAVING_USD || est.saving < s.warnedAt * 2)) return next(e)
+    // An orchestration worker or coordinator is never asked (nobody may be there; a dialog blocks the worker) and
+    // never handed off (the new agent would not hold its identity): the figures go to the log only.
+    if (s.orchestrated) {
+      s.warnedAt = est.saving
+      $.ui.log(`handoff-meter: ${line(s, est)}. Not asking: this session is part of an Orca orchestration run, which a handoff would break. Mute handoff-meter for orchestration runs.`)
+      return next(e)
+    }
+    // A wrap-up prompt leaves about one turn: no dialog, even on a cold cache.
+    if (wrap) {
+      s.warnedAt = Math.max(s.warnedAt, est.saving)
+      $.ui.log(`handoff-meter: ${line(s, est)}. Not asking: this prompt wraps the session up, so a handoff cannot pay for itself.`)
+      return next(e)
+    }
     const text = `${line(s, est)}. Handing off is the cheaper road from here (/handoff-meter handoff, or Orca's button).`
-    const unattended = UNATTENDED.has(e.origin.kind)
     if (s.guard === 'warn' || unattended) {
       s.warnedAt = est.saving
-      $.ui.log(`handoff-meter: ${text}${unattended ? ` Sending anyway, since this ${e.origin.kind} prompt cannot be sent again.` : ''}`)
+      $.ui.log(`handoff-meter: ${text}${unattended ? ` Sending anyway, since this ${mail ? 'agent mail' : `${e.origin.kind} prompt`} cannot be sent again.` : ''}`)
       return next(e)
     }
     let choice: string
     try {
-      choice = await $.ui.ask(`handoff-meter: ${line(s, est)}. Hand off to a fresh agent?`, { header: 'Handoff', options: [CHOICE_HAND, CHOICE_CLOSE, CHOICE_STAY, CHOICE_MUTE] })
+      choice = await $.ui.ask(`handoff-meter: ${line(s, est)}. Hand off to a fresh agent?`, { header: 'Handoff', options: [CHOICE_STAY, CHOICE_HAND, CHOICE_CLOSE, CHOICE_MUTE] })
     } catch {
       // No dialog (dismissed, or none can be drawn here): held once, as cache-tax does.
       return { drop: `handoff-meter: ${text} ${await hold($, s, e.text)}` }
@@ -590,6 +686,10 @@ export const register: Register = on => {
     const sentAt = e.agentId ? null : await now($)
     const r = yield* next(e)
     const u = r.usage
+    // A coordinator (or a worker) shows itself by its `orca orchestration` commands.
+    if (!e.agentId && !s.orchestrated && Array.isArray(r.toolUses)) {
+      for (const t of r.toolUses) if (typeof t?.input?.command === 'string' && ORCA_COMMAND.test(t.input.command)) s.orchestrated = true
+    }
     if (!e.agentId && u) {
       s.turnSteps++
       if (sentAt != null) s.lastAt = sentAt
