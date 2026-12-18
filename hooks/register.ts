@@ -163,21 +163,142 @@ function current(s: State): Estimate | null {
   return s.ctx && price ? estimate(s.ctx, s.baseline, s.steps, horizonOf(s), price, s.note, s.reread, s.cold) : null
 }
 
-function line(s: State, e: Estimate): string {
-  const h = horizonOf(s)
+function line(s: State, e: Estimate, h = horizonOf(s)): string {
   return `context ${kt(s.ctx)}${s.cold ? ' (cache cold)' : ''}: the next ${h} turn${h === 1 ? '' : 's'} here ≈ ${usd(e.cont)}; handing off ≈ ${usd(e.hand)} (saves ~${usd(e.saving)}` +
     (e.breakEven === 0 ? ', pays for itself at once)' : e.breakEven != null ? `, pays for itself after ${e.breakEven} turn${e.breakEven === 1 ? '' : 's'})` : ')')
 }
 
-// The dialog's question. The figures alone do not decide it: what does is how much work this agent has left, which
-// only the person knows. So it says the turns a handoff needs to pay off, and when to carry on whatever the figures
-// (on 2026-12-18 a restart checkpoint was handed off on the figures alone: ~1 turn was left, not 10).
-export function question(ctx: number, horizon: number, e: Estimate): string {
-  const figures = `${usd(e.cont)} here vs ${usd(e.hand)} with a fresh agent over ${horizon} turn${horizon === 1 ? '' : 's'}`
-  const when = e.breakEven === 0
-    ? `The cache is cold, so handing off is cheaper even for one turn (saves ~${usd(e.saving)}: ${figures}).`
-    : `Handing off pays off only if this agent has more than ${e.breakEven ?? horizon} turn${e.breakEven === 1 ? '' : 's'} of work left (then it saves up to ~${usd(e.saving)}: ${figures}).`
-  return `handoff-meter: context ${kt(ctx)}. ${when} Wrapping up, checkpointing or about to restart? Carry on. The fresh agent starts from a short excerpt and the transcript, so it re-reads files and may miss detail. Hand off to a fresh agent?`
+export type Progress = { turns: number; wrappingUp: boolean; reason: string }
+
+const PROGRESS_SYSTEM = [
+  'Estimate how many more user turns (including the pending message) remain in this coding session before the current task finishes, wraps up, checkpoints, or restarts.',
+  'Reply with ONLY a JSON object: {"turns": <integer 1-20>, "wrappingUp": <boolean>, "reason": "<under 8 words>"}.',
+  'Set wrappingUp=true if the agent is finishing up, running a final check, committing, checkpointing, restarting, or answering a quick closing question (about 1-2 turns left).',
+  'Set wrappingUp=false if substantial work, multiple files or steps, debugging, or a new task remains.',
+].join('\n')
+
+const PROGRESS_TIMEOUT_MS = 4000
+const PROGRESS_MAX_TURNS = 20
+
+// Compact view of session progress for the remaining-work check: goal, latest task/todo state, recent turns, and pending message.
+export function progressSnapshot(messages: readonly SessionMessage[], nextPrompt: string): string {
+  const parts: string[] = []
+  let todos: string[] = []
+  const tasks = new Map<string, { subject: string; status: string }>()
+  let taskSeq = 0
+  const turns: Array<{ role: 'U' | 'A'; text: string }> = []
+
+  for (const m of messages) {
+    for (const t of m.toolUses) {
+      if (t.tool === 'TodoWrite' && Array.isArray(t.input?.todos)) {
+        todos = (t.input.todos as Array<Record<string, unknown>>)
+          .slice(0, 12)
+          .map(item => `[${String(item.status ?? 'pending')}] ${clip(String(item.content ?? '').replace(/\s+/g, ' ').trim(), 100)}`)
+          .filter(x => !x.endsWith('] '))
+      } else if (t.tool === 'TaskCreate' && typeof t.input?.subject === 'string') {
+        const id = String(++taskSeq)
+        tasks.set(id, { subject: clip(t.input.subject.replace(/\s+/g, ' ').trim(), 100), status: 'pending' })
+      } else if (t.tool === 'TaskUpdate' && t.input?.taskId != null) {
+        const id = String(t.input.taskId)
+        const cur = tasks.get(id) ?? { subject: `task ${id}`, status: 'pending' }
+        if (typeof t.input.subject === 'string') cur.subject = clip(t.input.subject.replace(/\s+/g, ' ').trim(), 100)
+        if (typeof t.input.status === 'string') cur.status = t.input.status
+        tasks.set(id, cur)
+      }
+    }
+    const text = compact(strip(m.text ?? ''))
+    if (!text || /^(<(local-command|command-name|task-notification)|\[Request interrupted)/.test(text)) continue
+    if (m.role === 'user' && HANDOFF_PROMPT.test(text)) continue
+    turns.push({ role: m.role === 'user' ? 'U' : 'A', text })
+  }
+
+  const firstUser = turns.findIndex(t => t.role === 'U')
+  if (firstUser >= 0) parts.push(`Goal: ${clip(turns[firstUser]!.text, 400)}`)
+
+  const taskLines = todos.length
+    ? todos
+    : [...tasks.values()].slice(0, 12).map(t => `[${t.status}] ${t.subject}`)
+  if (taskLines.length) parts.push(`Tasks:\n${taskLines.join('\n')}`)
+
+  const recent: string[] = []
+  let budget = 2200
+  for (let i = turns.length - 1; i >= 0 && recent.length < 6; i--) {
+    if (i === firstUser && recent.length > 0) continue
+    const t = turns[i]!
+    const line = `${t.role}: ${clip(t.text, t.role === 'A' ? 600 : 350)}`
+    if (line.length + 1 > budget) break
+    budget -= line.length + 1
+    recent.unshift(line)
+  }
+  if (recent.length) parts.push(`Recent:\n${recent.join('\n')}`)
+
+  const pending = compact(strip(nextPrompt))
+  if (pending) parts.push(`Pending user message: ${clip(pending, 800)}`)
+  return parts.join('\n\n')
+}
+
+export function parseProgress(raw: string): Progress | null {
+  const match = raw.match(/\{[\s\S]*\}/)
+  if (!match) return null
+  let obj: Record<string, unknown>
+  try { obj = JSON.parse(match[0]) } catch { return null }
+  if (typeof obj.turns !== 'number' || !Number.isFinite(obj.turns)) return null
+  const turns = Math.max(1, Math.min(PROGRESS_MAX_TURNS, Math.round(obj.turns)))
+  const wrappingUp = obj.wrappingUp === true || turns <= 1
+  const reason = typeof obj.reason === 'string'
+    ? clip(obj.reason.replace(/[\r\n]+/g, ' ').replace(/\s*[—–]\s*/g, ', ').replace(/\s+/g, ' ').trim().replace(/\.+$/, ''), 60)
+    : ''
+  return { turns, wrappingUp, reason }
+}
+
+// Fast cheap side check before showing the dialog: avoids interrupting wrap-ups and gives a recommendation when it asks.
+async function estimateProgress($: EngineInterface, nextPrompt: string): Promise<Progress | null> {
+  let messages: readonly SessionMessage[] = []
+  try { messages = await $.session.messages() } catch { /* fall back to transcript or prompt */ }
+  let snapshot = progressSnapshot(messages, nextPrompt)
+  if (!messages.length) {
+    try {
+      const { transcriptPath } = await $.session.info()
+      const { size } = await $.fs.stat(transcriptPath)
+      const offset = Math.max(0, size - TAIL_BYTES)
+      const tail = await $.fs.read(transcriptPath, { offset, length: size - offset })
+      const head = offset ? await $.fs.read(transcriptPath, { offset: 0, length: HEAD_BYTES }) : ''
+      const recent = excerpt(tail, 2400, head)
+      if (recent) {
+        const pending = compact(strip(nextPrompt))
+        snapshot = `Recent:\n${recent}${pending ? `\n\nPending user message: ${clip(pending, 800)}` : ''}`
+      }
+    } catch { /* no transcript */ }
+  }
+  if (!snapshot) return null
+  try {
+    const r = await $.model.complete({
+      model: 'haiku',
+      effort: 'low',
+      maxTokens: 120,
+      timeoutMs: PROGRESS_TIMEOUT_MS,
+      system: PROGRESS_SYSTEM,
+      prompt: snapshot,
+    })
+    return r?.isAnswered && r.text ? parseProgress(r.text) : null
+  } catch {
+    return null
+  }
+}
+
+export function question(ctx: number, horizon: number, e: Estimate, progress?: Progress | null, cold = false): string {
+  const head = `handoff-meter: context ${kt(ctx)}${cold ? ' (cache cold)' : ''}`
+  if (progress) {
+    const why = progress.reason ? ` (${progress.reason})` : ''
+    const detail = e.breakEven === 0
+      ? `cheaper even for 1 turn, saves ~${usd(e.saving)}`
+      : `breaks even after ${e.breakEven ?? horizon} turn${e.breakEven === 1 ? '' : 's'}, saves ~${usd(e.saving)}`
+    return `${head}, ~${progress.turns} turn${progress.turns === 1 ? '' : 's'} left${why}. Handoff recommended: ${detail}. Hand off?`
+  }
+  const detail = e.breakEven === 0
+    ? `Handoff is cheaper even for 1 turn (saves ~${usd(e.saving)} over ${horizon} turn${horizon === 1 ? '' : 's'}).`
+    : `Handoff pays off after >${e.breakEven ?? horizon} turn${e.breakEven === 1 ? '' : 's'} (saves ~${usd(e.saving)} over ${horizon} turn${horizon === 1 ? '' : 's'}).`
+  return `${head}. ${detail} Hand off?`
 }
 
 function refresh($: EngineInterface, s: State): void {
@@ -751,7 +872,24 @@ export const register: Register = on => {
       $.ui.log(`handoff-meter: ${line(s, est)}. Not asking: this prompt wraps the session up, so a handoff cannot pay for itself.`)
       return next(e)
     }
-    const text = `${line(s, est)}. Handing off is the cheaper road from here (/handoff-meter handoff, or Orca's button).`
+    let activeEst = est
+    let activeHorizon = horizonOf(s)
+    let progress: Progress | null = null
+    if (!unattended && s.guard === 'refuse') {
+      progress = await estimateProgress($, e.text)
+      if (progress) {
+        if (progress.wrappingUp) return next(e)
+        const price = priceOf(s.model, s.ctx)
+        if (price) {
+          const est2 = estimate(s.ctx, s.baseline, s.steps, progress.turns, price, s.note, s.reread, s.cold)
+          const coldStillWorth = s.cold && s.ctx >= COLD_TOKENS && est2.saving > 0
+          if (!coldStillWorth && est2.saving <= MIN_SAVING_USD) return next(e)
+          activeEst = est2
+          activeHorizon = progress.turns
+        }
+      }
+    }
+    const text = `${line(s, activeEst, activeHorizon)}. Handing off is the cheaper road from here (/handoff-meter handoff, or Orca's button).`
     if (s.guard === 'warn' || unattended) {
       s.warnedAt = est.saving
       $.ui.log(`handoff-meter: ${text}${unattended ? ` Sending anyway, since this ${mail ? 'agent mail' : `${e.origin.kind} prompt`} cannot be sent again.` : ''}`)
@@ -759,13 +897,13 @@ export const register: Register = on => {
     }
     let choice: string
     try {
-      choice = await $.ui.ask(question(s.ctx, horizonOf(s), est), { header: 'Handoff', options: [CHOICE_STAY, CHOICE_HAND, CHOICE_CLOSE, CHOICE_MUTE] })
+      choice = await $.ui.ask(question(s.ctx, activeHorizon, activeEst, progress, s.cold), { header: 'Handoff', options: [CHOICE_STAY, CHOICE_HAND, CHOICE_CLOSE, CHOICE_MUTE] })
     } catch {
       // No dialog (dismissed, or none can be drawn here): held once, as cache-tax does.
       return { drop: `handoff-meter: ${text} ${await hold($, s, e.text)}` }
     }
     // Any answer counts as the warning seen: it comes back only once the saving has doubled.
-    s.warnedAt = est.saving
+    s.warnedAt = Math.max(est.saving, activeEst.saving)
     if (choice === CHOICE_HAND || choice === CHOICE_CLOSE) {
       try {
         return { drop: await handOff($, s, e.text, choice === CHOICE_CLOSE) }

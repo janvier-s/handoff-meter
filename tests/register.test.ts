@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { pruneReads, compact, estimate, excerpt, handoffPrompt, median, orchestratedTranscript, priceOf, pushed, question, touchedDirs, withHeld } from '../hooks/register'
+import { parseProgress, progressSnapshot, pruneReads, compact, estimate, excerpt, handoffPrompt, median, orchestratedTranscript, priceOf, pushed, question, touchedDirs, withHeld } from '../hooks/register'
 
 const OPUS: [number, number, number] = [0.2, 8, 20]
 const near = (a: number, b: number) => Math.abs(a - b) < 1e-9
@@ -551,13 +551,101 @@ test('status names the orchestration and the last origin', async ($, on) => {
   expect(st.text).toContain("last prompt's origin: sdk")
 })
 
-test('the question says how many turns of work a handoff needs, and to carry on when wrapping up', async () => {
+test('question is short, has no em dashes, and includes progress recommendation when available', async () => {
   const q = question(116000, 10, estimate(116000, 30000, 8, 10, OPUS))
   expect(q).toContain('context 116k')
-  expect(q).toMatch(/pays off only if this agent has more than \d+ turns? of work left/)
-  expect(q).toContain('Wrapping up, checkpointing or about to restart? Carry on.')
-  const cold = question(150000, 10, estimate(150000, 30000, 8, 10, OPUS, 3000, 25000, true))
-  expect(cold).toContain('cheaper even for one turn')
+  expect(q).toMatch(/Handoff pays off after >\d+ turns?/)
+  expect(q).not.toContain('—')
+  expect(q.length < 130).toBe(true)
+
+  const cold = question(150000, 10, estimate(150000, 30000, 8, 10, OPUS, 3000, 25000, true), null, true)
+  expect(cold).toContain('(cache cold)')
+  expect(cold).toContain('cheaper even for 1 turn')
+  expect(cold).not.toContain('—')
+
+  const rec = question(250000, 6, estimate(250000, 30000, 8, 6, OPUS), { turns: 6, wrappingUp: false, reason: '3 files left to edit' })
+  expect(rec).toContain('~6 turns left (3 files left to edit)')
+  expect(rec).toContain('Handoff recommended:')
+  expect(rec).not.toContain('—')
+})
+
+test('progressSnapshot keeps goal, latest todos/tasks, recent chat and pending message', async () => {
+  const snap = progressSnapshot([
+    { role: 'user', text: 'Refactor the parser and tests', toolUses: [] },
+    { role: 'assistant', text: 'Updated parser.', toolUses: [{ tool: 'TodoWrite', input: { todos: [{ content: 'Refactor parser', status: 'completed' }, { content: 'Fix tests', status: 'in_progress' }] }, tool_use_id: '1' }] },
+  ], 'run the suite and commit')
+  expect(snap).toContain('Goal: Refactor the parser and tests')
+  expect(snap).toContain('[completed] Refactor parser')
+  expect(snap).toContain('[in_progress] Fix tests')
+  expect(snap).toContain('Pending user message: run the suite and commit')
+
+  const taskSnap = progressSnapshot([
+    { role: 'assistant', text: '', toolUses: [
+      { tool: 'TaskCreate', input: { subject: 'Edit foo.ts' }, tool_use_id: 'a' },
+      { tool: 'TaskUpdate', input: { taskId: '1', status: 'completed' }, tool_use_id: 'b' },
+    ] },
+  ], 'done?')
+  expect(taskSnap).toContain('[completed] Edit foo.ts')
+})
+
+test('parseProgress parses JSON, clamps turns, treats 1 turn as wrapping up and strips em dashes', async () => {
+  expect(parseProgress('```json\n{"turns": 1, "wrappingUp": false, "reason": "final check — almost done."}\n```')).toEqual({
+    turns: 1,
+    wrappingUp: true,
+    reason: 'final check, almost done',
+  })
+  expect(parseProgress('{"turns": 50, "wrappingUp": false, "reason": "big refactor"}')).toEqual({
+    turns: 20,
+    wrappingUp: false,
+    reason: 'big refactor',
+  })
+  expect(parseProgress('not json')).toBe(null)
+})
+
+test('progress check skips dialog when wrapping up, even on a cold cache', async ($, on) => {
+  on('session.messages', () => ({ value: [
+    { role: 'user', text: 'Fix bug', toolUses: [] },
+    { role: 'assistant', text: 'All tests pass, ready to commit.', toolUses: [] },
+  ] }))
+  on('model.complete', () => ({ value: { isAnswered: true, text: '{"turns": 1, "wrappingUp": true, "reason": "final commit only"}' } as any }))
+  const r = await session($, on, {
+    ctx: 250000,
+    ask: 'Carry on here',
+    resume: { context_tokens: 250000, prompt_cache_likely_expired: true },
+    first: 'commit and push',
+    texts: [],
+  })
+  expect(r.asks.length).toBe(0)
+  expect(r.sends[0]?.text).toBe('commit and push')
+  expect(warnings(r).length).toBe(0)
+})
+
+test('progress check skips dialog when remaining turns do not pay off, then asks if work expands', async ($, on) => {
+  on('session.messages', () => ({ value: [{ role: 'user', text: 'Small fix', toolUses: [] }] }))
+  const replies = [
+    '{"turns": 2, "wrappingUp": false, "reason": "one small edit left"}',
+    '{"turns": 8, "wrappingUp": false, "reason": "new feature across 5 files"}',
+  ]
+  let idx = 0
+  on('model.complete', () => ({ value: { isAnswered: true, text: replies[idx++] ?? replies[1]! } as any }))
+  // At 150k warm on Opus 5.5, breakEven is 4 turns: 2 turns left skips, 8 turns left asks with recommendation.
+  const r = await session($, on, {
+    ctx: 150000,
+    ask: 'Carry on here',
+    texts: ['just tweak that label', 'now add dark mode across all pages'],
+  })
+  expect(r.asks.length).toBe(1)
+  expect(r.asks[0]).toContain('~8 turns left (new feature across 5 files)')
+  expect(r.asks[0]).toContain('Handoff recommended:')
+  expect(warnings(r).length).toBe(0)
+})
+
+test('progress check falls back cleanly when model.complete is unavailable', async ($, on) => {
+  on('model.complete', () => ({ value: { isAnswered: false, reason: 'api-error' } as any }))
+  const r = await session($, on, { ctx: 250000, ask: 'Carry on here', texts: ['continue'] })
+  expect(r.asks.length).toBe(1)
+  expect(r.asks[0]).toContain('context 250k.')
+  expect(r.asks[0]).toContain('Handoff pays off after >')
 })
 
 test('context warning preserves other hooks and rearms below 75%', async ($, on) => {

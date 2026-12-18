@@ -4,11 +4,11 @@
 
 A Claude Code mod in the spirit of [cache-tax](https://github.com/karanb192/claude-code-mods). Before a send, once the cache is cold on a context of 50k tokens or more, or once handing off to a fresh agent would be cheaper over the next few turns, it holds that send and asks:
 
-> handoff-meter: context 250k. Handing off pays off only if this agent has more than 2 turns of work left (then it saves up to ~$2.45: $4.00 here vs $1.55 with a fresh agent over 10 turns). Wrapping up, checkpointing or about to restart? Carry on. The fresh agent starts from a short excerpt and the transcript, so it re-reads files and may miss detail. Hand off to a fresh agent?
-
-The figures cannot know how much work is left; you do. The question says how many more turns a handoff needs to pay off, so compare that with the work you expect.
+> handoff-meter: context 250k, ~6 turns left (3 files left to edit). Handoff recommended: breaks even after 2 turns, saves ~$1.45. Hand off?
 >
 > **Carry on here** · **Hand off now** · **Hand off, close this agent** · **Carry on, mute handoff-meter**
+
+Before showing the dialog, it runs a fast Haiku side check on the goal, current task/todo list, recent chat and pending message to estimate how many turns remain. If the agent is wrapping up, checkpointing or has too few turns left to pay off, it silently skips the dialog. If the side check is unavailable, it falls back to a short break-even line.
 
 **Carry on here** comes first, so anything that picks a default answer carries on.
 
@@ -77,7 +77,7 @@ A prompt no person sent (a task notification, a scheduled trigger, Orca agent ma
 
 - **Orca orchestration workers and coordinators.** A dialog blocks an unattended worker ("Worker is waiting on a prompt"), and a handoff breaks the run: the new agent is not the Orca worker, so its `worker_done` is refused (`worker_identity_changed`, `missing_dispatch_id`), and a handed-off coordinator can take the run binding from the real one, which is still active. A session counts as part of a run once it shows any of these: a dispatched worker's first prompt ("You are a dispatched worker", a task ID), agent mail ("You have 1 orchestration message", "──── From: ORCA_SESSION_ID:"), or an `orca orchestration` command among its tool calls. In Orca, a resumed session's transcript is checked once for the same signs. In such a session the figures go to the log only. `/handoff-meter handoff` refuses there; `/handoff-meter handoff --force` hands off anyway.
 - **Agent mail in an Orca chat.** An Orca chat is an Agent SDK host, so every prompt in it, the user's own typing included, arrives with origin `sdk`; the origin cannot tell mail from a person. Mail is recognised by its text and treated as unattended.
-- **Wrap-up prompts.** A prompt that asks the session to wrap up (a checkpoint, a restart request, `progress.md`, `worker_done`, `/exit`, "wrap up", "hand off") leaves about one turn, and a handoff cannot pay for itself in one turn. It is never asked about, even on a cold cache, and it and the next send are priced at a horizon of 1 turn.
+- **Wrap-up prompts and near-done sessions.** A prompt that explicitly asks to wrap up (a checkpoint, a restart request, `progress.md`, `worker_done`, `/exit`, "wrap up", "hand off") is skipped immediately, even on a cold cache, and priced at 1 turn. For other prompts that cross the threshold, a fast Haiku check inspects the recent conversation, task/todo state and pending message: if the session is wrapping up or the estimated remaining turns do not beat break-even, the dialog is silently skipped.
 
 **Recommendation:** mute handoff-meter for orchestration runs (`/handoff-meter mute`, or disable the plugin for the day). The detection above is a safety net, not a guarantee: a worker it does not recognise is still asked.
 
