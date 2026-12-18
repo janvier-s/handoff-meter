@@ -49,7 +49,7 @@ handoff = fresh × write + H × N × fresh × read
 fresh   = baseline + handoff prompt + re-reading
 ```
 
-- **H**: the turns you expect to keep going (default 10, `/handoff-meter horizon`).
+- **H**: the turns you expect to keep going (default 10, `/handoff-meter horizon`). Before showing the dialog, the Haiku check estimates how many turns actually remain and re-prices on that number.
 - **N**: requests per turn, the median of the last 10 turns, so one heavy turn (a scan of 40 requests) does not skew it. Effort level changes this, never the per-token price.
 - **context**: the prompt size of this agent's latest request, so the whole conversation as it stands; subagents and a turn's total usage don't count.
 - **baseline**: a fresh session's first context, the median of the last 5 sessions, so one big first message does not skew it.
@@ -68,6 +68,8 @@ Prices are list prices for Fable 5.2 / 5.1 / 5, Mythos, Opus 5.5 / 5 / 4.x, Sonn
 | `/handoff-meter guard warn` | Show the figures without asking or stopping the send |
 | `/handoff-meter guard refuse` | Ask before the send (the default) |
 | `/handoff-meter mute` / `unmute` | Turn the warning off or on |
+| `/compact hm-prune` | Replace older identical standalone `Read` results (>= 4096 chars) with references to the newest copy |
+| `/compact hm-restore` | Restore text omitted by `hm-prune` while the newer copy is still in history |
 
 A prompt no person sent (a task notification, a scheduled trigger, Orca agent mail) is never stopped, only warned about.
 
@@ -85,6 +87,16 @@ A prompt no person sent (a task notification, a scheduled trigger, Orca agent ma
 
 The handoff prompt tells the new agent that it is not the prior session. When the prior session was part of an orchestration run (or might have been), it is told not to run `orca orchestration run-use`, worker-start, worker-stop or worker_done, and to report with a plain status message to the coordinator and a file such as `progress.md`.
 
+## Context pressure and duplicate reads
+
+After a main-session tool batch, the model gets one advisory at 85% of the reported context window. It rearms below 75%, on clear or after completed compaction. Mute silences the advisory.
+
+With this mod loaded, run `/compact hm-prune` to replace older copies of identical standalone Read text results (at least 4096 characters and identical arguments) with references to the newest copy. This changes active history and may invalidate cached input. No matching results skips compaction. Normal compaction is unchanged. Check that the updated mod is loaded first. Without it Claude treats hm-prune as ordinary summary instructions.
+
+Automatic pruning is enabled by default. After a main turn reaches 75%, the meter checks for duplicate reads. At 85% or more, it schedules pruning only if estimated savings reach 10% of the entire window (five removed characters per token). It waits one cache lifetime after the turn, defaulting to an hour if unknown. The session must stay open. New work cancels the timer, and a cache refresh prevents the scheduled edit. The meter checks the duplicates again before applying changes. Muted sessions and recognized Orca orchestration runs skip automatic pruning. The pressure advisory can still appear during a busy turn.
+
+Use `/compact hm-restore` while the reference and matching newer result are still present to restore omitted text. This cannot recover content lost to later summarization. Restoring can invalidate cached input. The meter estimates context after pruning until the next measured request.
+
 ## Development
 
 ```sh
@@ -95,13 +107,3 @@ claude plugin test .
 ## Licence
 
 MIT
-
-## Context pressure and duplicate reads
-
-After a main-session tool batch, the model gets one advisory at 85% of the reported context window. It rearms below 75%, on clear or after completed compaction. Mute silences the advisory.
-
-With this mod loaded, run `/compact hm-prune` to replace older copies of identical standalone Read text results (at least 4096 characters and identical arguments) with references to the newest copy. This changes active history and may invalidate cached input. No matching results skips compaction. Normal compaction is unchanged. Check that the updated mod is loaded first. Without it Claude treats hm-prune as ordinary summary instructions.
-
-Automatic pruning is enabled by default. After a main turn reaches 75%, the meter checks for duplicate reads. At 85% or more, it schedules pruning only if estimated savings reach 10% of the entire window (five removed characters per token). It waits one cache lifetime after the turn, defaulting to an hour if unknown. The session must stay open. New work cancels the timer, and a cache refresh prevents the scheduled edit. The meter checks the duplicates again before applying changes. Muted sessions and recognized Orca orchestration runs skip automatic pruning. The pressure advisory can still appear during a busy turn.
-
-Use `/compact hm-restore` while the reference and matching newer result are still present to restore omitted text. This cannot recover content lost to later summarization. Restoring can invalidate cached input. The meter estimates context after pruning until the next measured request.
