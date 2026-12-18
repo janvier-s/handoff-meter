@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { compact, estimate, excerpt, handoffPrompt, median, orchestratedTranscript, priceOf, pushed, touchedDirs, withHeld } from '../hooks/register'
+import { compact, estimate, excerpt, handoffPrompt, median, orchestratedTranscript, priceOf, pushed, question, touchedDirs, withHeld } from '../hooks/register'
 
 const OPUS: [number, number, number] = [0.2, 8, 20]
 const near = (a: number, b: number) => Math.abs(a - b) < 1e-9
@@ -547,4 +547,13 @@ test('status names the orchestration and the last origin', async ($, on) => {
   const st = await $.command.run({ command: 'handoff-meter', args: 'status' } as any)
   expect(st.text).toContain('orchestration run: never asks')
   expect(st.text).toContain("last prompt's origin: sdk")
+})
+
+test('the question says how many turns of work a handoff needs, and to carry on when wrapping up', async () => {
+  const q = question(116000, 10, estimate(116000, 30000, 8, 10, OPUS))
+  expect(q).toContain('context 116k')
+  expect(q).toMatch(/pays off only if this agent has more than \d+ turns? of work left/)
+  expect(q).toContain('Wrapping up, checkpointing or about to restart? Carry on.')
+  const cold = question(150000, 10, estimate(150000, 30000, 8, 10, OPUS, 3000, 25000, true))
+  expect(cold).toContain('cheaper even for one turn')
 })

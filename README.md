@@ -4,7 +4,9 @@
 
 A Claude Code mod in the spirit of [cache-tax](https://github.com/karanb192/claude-code-mods). Before a send, once the cache is cold on a context of 50k tokens or more, or once handing off to a fresh agent would be cheaper over the next few turns, it holds that send and asks:
 
-> handoff-meter: context 250k: the next 10 turns here ≈ $4.00; handing off ≈ $1.55 (saves ~$2.45, pays for itself after 2 turns). Hand off to a fresh agent?
+> handoff-meter: context 250k. Handing off pays off only if this agent has more than 2 turns of work left (then it saves up to ~$2.45: $4.00 here vs $1.55 with a fresh agent over 10 turns). Wrapping up, checkpointing or about to restart? Carry on. The fresh agent starts from a short excerpt and the transcript, so it re-reads files and may miss detail. Hand off to a fresh agent?
+
+The figures cannot know how much work is left; you do. The question says how many more turns a handoff needs to pay off, so compare that with the work you expect.
 >
 > **Carry on here** · **Hand off now** · **Hand off, close this agent** · **Carry on, mute handoff-meter**
 

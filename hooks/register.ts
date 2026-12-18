@@ -169,6 +169,17 @@ function line(s: State, e: Estimate): string {
     (e.breakEven === 0 ? ', pays for itself at once)' : e.breakEven != null ? `, pays for itself after ${e.breakEven} turn${e.breakEven === 1 ? '' : 's'})` : ')')
 }
 
+// The dialog's question. The figures alone do not decide it: what does is how much work this agent has left, which
+// only the person knows. So it says the turns a handoff needs to pay off, and when to carry on whatever the figures
+// (on 2026-12-18 a restart checkpoint was handed off on the figures alone: ~1 turn was left, not 10).
+export function question(ctx: number, horizon: number, e: Estimate): string {
+  const figures = `${usd(e.cont)} here vs ${usd(e.hand)} with a fresh agent over ${horizon} turn${horizon === 1 ? '' : 's'}`
+  const when = e.breakEven === 0
+    ? `The cache is cold, so handing off is cheaper even for one turn (saves ~${usd(e.saving)}: ${figures}).`
+    : `Handing off pays off only if this agent has more than ${e.breakEven ?? horizon} turn${e.breakEven === 1 ? '' : 's'} of work left (then it saves up to ~${usd(e.saving)}: ${figures}).`
+  return `handoff-meter: context ${kt(ctx)}. ${when} Wrapping up, checkpointing or about to restart? Carry on. The fresh agent starts from a short excerpt and the transcript, so it re-reads files and may miss detail. Hand off to a fresh agent?`
+}
+
 function refresh($: EngineInterface, s: State): void {
   const e = current(s)
   $.ui.status(e && e.saving > MIN_SAVING_USD && !s.muted ? `hand off saves ~${usd(e.saving)}` : undefined)
@@ -657,7 +668,7 @@ export const register: Register = on => {
     }
     let choice: string
     try {
-      choice = await $.ui.ask(`handoff-meter: ${line(s, est)}. Hand off to a fresh agent?`, { header: 'Handoff', options: [CHOICE_STAY, CHOICE_HAND, CHOICE_CLOSE, CHOICE_MUTE] })
+      choice = await $.ui.ask(question(s.ctx, horizonOf(s), est), { header: 'Handoff', options: [CHOICE_STAY, CHOICE_HAND, CHOICE_CLOSE, CHOICE_MUTE] })
     } catch {
       // No dialog (dismissed, or none can be drawn here): held once, as cache-tax does.
       return { drop: `handoff-meter: ${text} ${await hold($, s, e.text)}` }
